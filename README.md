@@ -1,10 +1,10 @@
-# wanix
+# WANix
 
-**Turn any Git repository in the world into a reproducible Nix derivation, a distroless OCI container, and a verifiable SBOM—without touching upstream code or burning LLM tokens.**
+**WANix** (**W**rapper **A**round **[Nix](https://nixos.org/)**) — turn any Git repository in the world into a reproducible [Nix](https://nixos.org/) derivation, a distroless OCI container, and a verifiable SBOM—without touching upstream code or burning LLM tokens.
 
-## Why wanix?
+## Why WANix?
 
-Nix gives you hermetic builds, minimal distroless containers, instant rollbacks, and cryptographic supply-chain provenance—but historically required every upstream repo to adopt Nix or an engineer to hand-write brittle derivations.
+[Nix](https://nixos.org/) gives you hermetic builds, minimal distroless containers, instant rollbacks, and cryptographic supply-chain provenance—but historically required every upstream repo to adopt Nix or an engineer to hand-write brittle derivations.
 
 **wanix flips Nix to the consumer side.** Point `wanix compose` at any public GitHub repo, private GitLab repo over SSH, or monorepo subdirectory, and it automatically detects the toolchain, synthesizes a clean standard `./nix/<name>.nix` derivation, wires `flake.nix`, and iteratively heals missing dependencies and hashes until the build succeeds. Pair it with `wanix oci` and `wanix provenance` to turn arbitrary source repos into clean-room OCI images with CycloneDX 1.5 SBOMs and SLSA v1.0 attestations—all routed through your corporate Artifactory mirrors if configured.
 
