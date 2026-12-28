@@ -1,0 +1,686 @@
+import std.Conv
+import std.Fs
+import std.Map
+import std.Math
+import std.Str
+import std.Term
+import src.cache as Cache
+import src.core.catalog as Cat
+import src.core.flake as Flake
+import src.nix_ops as NixOps
+import src.store as Store
+
+// Lazygit-style Interactive TUI for wanix (Vercel/shadcn neutral charcoal & crisp white palette).
+// Launched automatically by `wanix` or `wanix <dir>`.
+//   Pane 0 [1]: Flake Packages (j/k, d=remove, i=init)
+//   Pane 1 [2]: Lock Inputs & Rollback Snapshots (r=rollback, u=vet update, U=apply update)
+//   Pane 2 [3]: Live <2ms Search (/ to search, a/Enter=add), Cache Radar (c), sh2-sync (s)
+
+fn st_bg() -> Term.Style {
+    return Term.style() |> Term.fg(Term.Color.Rgb((244, 244, 245))) |> Term.bg(Term.Color.Rgb((9, 9, 11)))
+}
+
+fn st_title(active: bool) -> Term.Style {
+    if active {
+        return Term.style() |> Term.fg(Term.Color.Rgb((250, 250, 250))) |> Term.bg(Term.Color.Rgb((9, 9, 11))) |> Term.bold()
+    }
+    return Term.style() |> Term.fg(Term.Color.Rgb((161, 161, 170))) |> Term.bg(Term.Color.Rgb((9, 9, 11)))
+}
+
+fn st_border(active: bool) -> Term.Style {
+    if active {
+        return Term.style() |> Term.fg(Term.Color.Rgb((228, 228, 231))) |> Term.bg(Term.Color.Rgb((9, 9, 11)))
+    }
+    return Term.style() |> Term.fg(Term.Color.Rgb((63, 63, 70))) |> Term.bg(Term.Color.Rgb((9, 9, 11)))
+}
+
+fn st_dim() -> Term.Style {
+    return Term.style() |> Term.fg(Term.Color.Rgb((113, 113, 122))) |> Term.bg(Term.Color.Rgb((9, 9, 11)))
+}
+
+fn st_muted() -> Term.Style {
+    return Term.style() |> Term.fg(Term.Color.Rgb((161, 161, 170))) |> Term.bg(Term.Color.Rgb((9, 9, 11)))
+}
+
+fn st_sel(active: bool) -> Term.Style {
+    if active {
+        return Term.style() |> Term.fg(Term.Color.Rgb((9, 9, 11))) |> Term.bg(Term.Color.Rgb((250, 250, 250))) |> Term.bold()
+    }
+    return Term.style() |> Term.fg(Term.Color.Rgb((244, 244, 245))) |> Term.bg(Term.Color.Rgb((39, 39, 42)))
+}
+
+fn st_ok() -> Term.Style {
+    return Term.style() |> Term.fg(Term.Color.Rgb((74, 222, 128))) |> Term.bg(Term.Color.Rgb((9, 9, 11)))
+}
+
+fn st_warn() -> Term.Style {
+    return Term.style() |> Term.fg(Term.Color.Rgb((251, 191, 36))) |> Term.bg(Term.Color.Rgb((9, 9, 11)))
+}
+
+fn st_err() -> Term.Style {
+    return Term.style() |> Term.fg(Term.Color.Rgb((248, 113, 113))) |> Term.bg(Term.Color.Rgb((9, 9, 11)))
+}
+
+fn st_header() -> Term.Style {
+    return Term.style() |> Term.fg(Term.Color.Rgb((250, 250, 250))) |> Term.bg(Term.Color.Rgb((24, 24, 27))) |> Term.bold()
+}
+
+fn st_bar() -> Term.Style {
+    return Term.style() |> Term.fg(Term.Color.Rgb((161, 161, 170))) |> Term.bg(Term.Color.Rgb((24, 24, 27)))
+}
+
+fn clip(s: str, max_w: i64) -> str {
+    if max_w <= 0 { return "" }
+    if len(s) <= max_w { return s }
+    if max_w <= 3 { return Str.substr(s, 0, max_w) }
+    return Str.substr(s, 0, max_w - 1) + "~"
+}
+
+fn pad_right(s: str, w: i64) -> str {
+    let c = clip(s, w)
+    let rem = w - len(c)
+    if rem <= 0 { return c }
+    return c + Str.repeat(" ", rem)
+}
+
+fn fmt_mb(bytes: i64) -> str {
+    let mb10 = (bytes * 10) / 1048576
+    let whole = mb10 / 10
+    let frac = Math.abs(mb10 % 10)
+    return Conv.i64_to_str(whole) + "." + Conv.i64_to_str(frac) + " MB"
+}
+
+fn draw_box(f_in: Term.Frame, x: i64, y: i64, w: i64, h: i64, title: str, active: bool) -> Term.Frame {
+    if w < 4 || h < 3 {
+        return f_in
+    }
+    var f = f_in
+    let bs = st_border(active)
+    let ts = st_title(active)
+    f = Term.put(f, x, y, "┌" + Str.repeat("─", w - 2) + "┐", bs)
+    f = Term.put(f, x, y + h - 1, "└" + Str.repeat("─", w - 2) + "┘", bs)
+    var r = y + 1
+    while r < y + h - 1 {
+        f = Term.put(f, x, r, "│", bs)
+        f = Term.put(f, x + w - 1, r, "│", bs)
+        r += 1
+    }
+    let t = " " + clip(title, w - 6) + " "
+    f = Term.put(f, x + 2, y, t, ts)
+    return f
+}
+
+struct TuiState {
+    dir: str,
+    pane: i64,             // 0 = packages, 1 = snapshots/locks, 2 = right pane (search/detail)
+    right_mode: str,       // "search", "cache", "vet", "inspect"
+    searching: bool,       // true when typing in search box
+    query: str,
+    search_us: i64,
+    has_flake: bool,
+    flake_pkgs: [str],
+    pkg_sel: i64,
+    scan_rec: Flake.ScanResult,
+    lock_inputs: [(str, str)],
+    snapshots: [Store.Snapshot],
+    snap_sel: i64,
+    hits: [Cat.PkgHit],
+    hit_sel: i64,
+    cache_lines: [str],
+    vet_lines: [str],
+    status: str,
+    status_kind: str,      // "muted", "ok", "warn", "err"
+}
+
+fn reload_state!(st: TuiState) -> TuiState {
+    let fnix = NixOps.read_flake_nix!(st.dir)
+    let flock = NixOps.read_flake_lock!(st.dir)
+    let has_f = len(fnix) > 0
+    let pkgs = if has_f { Flake.parse_flake_packages(fnix) } else { [] }
+    let scan = NixOps.scan_repo!(st.dir)
+    let lock_m = Flake.parse_flake_lock_inputs(flock)
+    var l_list: [(str, str)] = []
+    for k in Map.keys(lock_m) {
+        let v = Map.get_or(lock_m, k, ("", 0))
+        l_list = push(l_list, (k, v.0))
+    }
+    var snaps: [Store.Snapshot] = []
+    match Store.open_store!(st.dir) {
+        Result.Ok(db) => {
+            snaps = Store.list_snapshots!(db, 20)
+        },
+        Result.Err(_) => {},
+    }
+    let q = if len(st.query) > 0 { st.query } else { "sqlite" }
+    var hits: [Cat.PkgHit] = []
+    var sus = 0
+    match Store.find_packages!(st.dir, q, 18) {
+        Result.Ok(pair) => {
+            hits = pair.0
+            sus = pair.1
+        },
+        Result.Err(_) => {},
+    }
+    let psel = if len(pkgs) == 0 { 0 } else { Math.min_i64(st.pkg_sel, len(pkgs) - 1) }
+    let ssel = if len(snaps) == 0 { 0 } else { Math.min_i64(st.snap_sel, len(snaps) - 1) }
+    let hsel = if len(hits) == 0 { 0 } else { Math.min_i64(st.hit_sel, len(hits) - 1) }
+    return TuiState {
+        ..st,
+        has_flake: has_f,
+        flake_pkgs: pkgs,
+        pkg_sel: psel,
+        scan_rec: scan,
+        lock_inputs: l_list,
+        snapshots: snaps,
+        snap_sel: ssel,
+        hits: hits,
+        hit_sel: hsel,
+        search_us: sus,
+    }
+}
+
+fn render_tui(st: TuiState, cols: i64, rows: i64) -> Term.Frame {
+    let w = Math.max_i64(cols, 60)
+    let h = Math.max_i64(rows, 18)
+    var f = Term.frame(w, h)
+    f = Term.fill(f, 0, 0, w, h, " ", st_bg())
+
+    // Top bar (row 0)
+    f = Term.fill(f, 0, 0, w, 1, " ", st_header())
+    let flake_tag = if st.has_flake { "flake.nix (" + Conv.i64_to_str(len(st.flake_pkgs)) + " pkgs)" } else { "no flake.nix (press i to init)" }
+    f = Term.put(f, 1, 0, "wanix", st_header())
+    f = Term.put(f, 8, 0, clip(st.dir + "  ·  " + flake_tag, w - 10), st_bar())
+
+    // Layout: left column (36% width), right column (64% width)
+    let body_y = 1
+    let body_h = h - 3
+    let left_w = Math.min_i64(44, Math.max_i64(26, (w * 36) / 100))
+    let right_x = left_w
+    let right_w = w - left_w
+    let top_h = Math.max_i64((body_h * 56) / 100, 7)
+    let bot_y = body_y + top_h
+    let bot_h = body_h - top_h
+
+    // Pane 0: Flake Packages
+    f = draw_box(f, 0, body_y, left_w, top_h, "[1] Packages (" + Conv.i64_to_str(len(st.flake_pkgs)) + ")", st.pane == 0)
+    let p_inner_w = left_w - 3
+    if !st.has_flake {
+        f = Term.put(f, 2, body_y + 2, clip("No flake.nix yet.", p_inner_w), st_muted())
+        f = Term.put(f, 2, body_y + 3, clip("Detected: " + Str.join(st.scan_rec.detected_stacks, ", "), p_inner_w), st_dim())
+        f = Term.put(f, 2, body_y + 5, clip("Press 'i' to generate!", p_inner_w), st_ok())
+    } else if len(st.flake_pkgs) == 0 {
+        f = Term.put(f, 2, body_y + 2, clip("(empty packages list)", p_inner_w), st_dim())
+        f = Term.put(f, 2, body_y + 3, clip("Press '/' to find & add", p_inner_w), st_muted())
+    } else {
+        let max_vis = top_h - 2
+        var start_i = 0
+        if st.pkg_sel >= max_vis {
+            start_i = st.pkg_sel - max_vis + 1
+        }
+        var row_i = 0
+        while row_i < max_vis && start_i + row_i < len(st.flake_pkgs) {
+            let idx = start_i + row_i
+            let p = st.flake_pkgs[idx]
+            let is_cur = idx == st.pkg_sel
+            let prefix = if is_cur { "▸ " } else { "  " }
+            let sty = if is_cur { st_sel(st.pane == 0) } else { st_bg() }
+            f = Term.put(f, 1, body_y + 1 + row_i, pad_right(prefix + p, left_w - 2), sty)
+            row_i += 1
+        }
+    }
+
+    // Pane 1: Lock Inputs & Snapshots
+    f = draw_box(f, 0, bot_y, left_w, bot_h, "[2] Lock & Snapshots (" + Conv.i64_to_str(len(st.snapshots)) + ")", st.pane == 1)
+    var b_row = bot_y + 1
+    let b_max = bot_y + bot_h - 1
+    if len(st.lock_inputs) > 0 && b_row < b_max {
+        let li = st.lock_inputs[0]
+        f = Term.put(f, 2, b_row, clip("lock: " + li.0 + "@" + li.1, left_w - 4), st_dim())
+        b_row += 1
+    }
+    if len(st.snapshots) == 0 {
+        if b_row < b_max {
+            f = Term.put(f, 2, b_row, clip("No snapshots yet", left_w - 4), st_dim())
+        }
+    } else {
+        var si = 0
+        while b_row < b_max && si < len(st.snapshots) {
+            let sn = st.snapshots[si]
+            let is_cur = si == st.snap_sel
+            let line = "#" + Conv.i64_to_str(sn.id) + " " + sn.label
+            let sty = if is_cur { st_sel(st.pane == 1) } else { st_muted() }
+            f = Term.put(f, 1, b_row, pad_right((if is_cur { "▸ " } else { "  " }) + line, left_w - 2), sty)
+            b_row += 1
+            si += 1
+        }
+    }
+
+    // Pane 2: Right Contextual Pane (Search / Cache Radar / Update Vet)
+    let r_title = if st.right_mode == "cache" {
+        "[3] Pre-Flight Cache & Closure Radar"
+    } else if st.right_mode == "vet" {
+        "[3] Flake Update Vetting"
+    } else {
+        "[3] Package Search (" + Conv.i64_to_str(st.search_us) + "us SIMD) — press /"
+    }
+    f = draw_box(f, right_x, body_y, right_w, body_h, r_title, st.pane == 2)
+    let rx = right_x + 2
+    let rw = right_w - 4
+
+    if st.right_mode == "cache" {
+        var rr = body_y + 1
+        for ln in st.cache_lines {
+            if rr >= body_y + body_h - 1 { break }
+            let sty = if Str.contains(ln, "MISS") || Str.contains(ln, "!") {
+                st_warn()
+            } else if Str.contains(ln, "local") || Str.contains(ln, "ok") {
+                st_ok()
+            } else {
+                st_bg()
+            }
+            f = Term.put(f, rx, rr, clip(ln, rw), sty)
+            rr += 1
+        }
+    } else if st.right_mode == "vet" {
+        var rr = body_y + 1
+        for ln in st.vet_lines {
+            if rr >= body_y + body_h - 1 { break }
+            let sty = if Str.contains(ln, "updated") || Str.contains(ln, "->") {
+                st_warn()
+            } else if Str.contains(ln, "unchanged") {
+                st_dim()
+            } else {
+                st_bg()
+            }
+            f = Term.put(f, rx, rr, clip(ln, rw), sty)
+            rr += 1
+        }
+    } else {
+        // Live Search Input + Results Table
+        let prompt = if st.searching { "/ " + st.query + "█" } else { "/ " + st.query }
+        let p_sty = if st.searching { st_sel(true) } else { st_bar() }
+        f = Term.put(f, right_x + 1, body_y + 1, pad_right(" " + prompt, right_w - 2), p_sty)
+        f = Term.put(f, rx, body_y + 2, clip("ATTR                 MATCH                  BINS / SUMMARY", rw), st_dim())
+
+        let list_y = body_y + 3
+        let detail_h = 5
+        let list_h = Math.max_i64(body_h - 4 - detail_h, 3)
+        var hi = 0
+        while hi < list_h && hi < len(st.hits) {
+            let hit = st.hits[hi]
+            let is_cur = hi == st.hit_sel
+            let col1 = pad_right(hit.attr, 20)
+            let col2 = pad_right(hit.match_reason, 22)
+            let info = if len(hit.bins) > 0 { hit.bins } else { hit.summary }
+            let row_txt = (if is_cur { "▸ " } else { "  " }) + col1 + " " + col2 + " " + info
+            let sty = if is_cur { st_sel(st.pane == 2) } else { st_bg() }
+            f = Term.put(f, right_x + 1, list_y + hi, pad_right(row_txt, right_w - 2), sty)
+            hi += 1
+        }
+
+        // Bottom inspector detail for highlighted search hit
+        let dy = body_y + body_h - detail_h - 1
+        if dy > list_y && len(st.hits) > 0 && st.hit_sel < len(st.hits) {
+            let cur = st.hits[st.hit_sel]
+            f = Term.put(f, right_x + 1, dy, Str.repeat("─", right_w - 2), st_border(false))
+            f = Term.put(f, rx, dy + 1, clip(cur.attr + "  [" + cur.category + "]  " + cur.summary, rw), st_title(true))
+            f = Term.put(f, rx, dy + 2, clip("bins: " + (if len(cur.bins) > 0 { cur.bins } else { "-" }), rw), st_muted())
+            f = Term.put(f, rx, dy + 3, clip("libs: " + (if len(cur.libs) > 0 { cur.libs } else { "-" }), rw), st_dim())
+        }
+    }
+
+    // Status line (row h - 2)
+    let s_sty = if st.status_kind == "ok" {
+        st_ok()
+    } else if st.status_kind == "warn" {
+        st_warn()
+    } else if st.status_kind == "err" {
+        st_err()
+    } else {
+        st_muted()
+    }
+    f = Term.put(f, 1, h - 2, clip(st.status, w - 2), s_sty)
+
+    // Bottom keybinding bar (row h - 1)
+    f = Term.fill(f, 0, h - 1, w, 1, " ", st_bar())
+    let keys = if st.searching {
+        " Type to filter (<2ms SIMD) · Enter: finish search · Esc: cancel"
+    } else {
+        " /:search  a:add  d:remove  i:init  c:cache-radar  u:vet-update  U:apply-update  r:rollback  s:sh2-sync  Tab:pane  q:quit"
+    }
+    f = Term.put(f, 0, h - 1, clip(keys, w), st_bar())
+    return f
+}
+
+pub fn run_tui!(project_dir: str) -> Result<bool, str> {
+    if !Term.is_tty!() {
+        return Result.Err("stdout/stdin is not a TTY; use subcommands like `wanix find`, `wanix scan`, `wanix check`")
+    }
+    // Index local /nix/store once on first launch if store table is empty
+    match Store.open_store!(project_dir) {
+        Result.Ok(db) => {
+            if Store.get_meta!(db, "store_indexed", "") == "" {
+                let _ = Store.index_local_nix_store!(db, 200)
+                Store.set_meta!(db, "store_indexed", "1")
+            }
+        },
+        Result.Err(_) => {},
+    }
+
+    var st = reload_state!(TuiState {
+        dir: project_dir,
+        pane: 2,
+        right_mode: "search",
+        searching: false,
+        query: "",
+        search_us: 0,
+        has_flake: false,
+        flake_pkgs: [],
+        pkg_sel: 0,
+        scan_rec: Flake.ScanResult { detected_stacks: [], recommended_pkgs: [], reasons: [] },
+        lock_inputs: [],
+        snapshots: [],
+        snap_sel: 0,
+        hits: [],
+        hit_sel: 0,
+        cache_lines: ["Press 'c' to run Pre-Flight Cache-Miss & Closure Radar."],
+        vet_lines: ["Press 'u' to dry-run `nix flake update` and inspect input commit diffs.", "Press 'U' to apply the update (auto-snapshots flake.lock first)."],
+        status: "Ready. Press '/' to search binaries/headers/packages in <2ms, or 'c' for Cache Radar.",
+        status_kind: "muted",
+    })
+
+    let opts = Term.default_options()
+    let sess = Term.enter!(opts)?
+    defer Term.leave!(sess)
+
+    var sz = match Term.size!() {
+        Result.Ok(s) => s,
+        Result.Err(_) => Term.Size { cols: 100, rows: 30 },
+    }
+    var prev = Term.frame(0, 0)
+
+    while true {
+        let next = render_tui(st, sz.cols, sz.rows)
+        prev = Term.present!(sess, prev, next)?
+
+        let ev_opt = Term.poll_event!(sess, 250)?
+        match ev_opt {
+            Option.None => {},
+            Option.Some(ev) => {
+                match ev {
+                    Term.Event.Resize(nsz) => {
+                        sz = nsz
+                    },
+                    Term.Event.Eof => break,
+                    Term.Event.Key(ke) => {
+                        if ke.mods.ctrl && ke.key == Term.Key.Char("c") {
+                            break
+                        }
+                        if st.searching {
+                            match ke.key {
+                                Term.Key.Esc => {
+                                    st.searching = false
+                                    st.status = "Search exited."
+                                    st.status_kind = "muted"
+                                },
+                                Term.Key.Enter => {
+                                    st.searching = false
+                                    st.pane = 2
+                                    st.status = "Select a package with j/k and press 'a' to add to flake.nix."
+                                    st.status_kind = "ok"
+                                },
+                                Term.Key.Backspace => {
+                                    if len(st.query) > 0 {
+                                        st.query = Str.substr(st.query, 0, len(st.query) - 1)
+                                        st = reload_state!(st)
+                                    }
+                                },
+                                Term.Key.Char(ch) => {
+                                    st.query = st.query + ch
+                                    st.hit_sel = 0
+                                    st = reload_state!(st)
+                                },
+                                _ => {},
+                            }
+                            continue
+                        }
+
+                        match ke.key {
+                            Term.Key.Tab => {
+                                st.pane = (st.pane + 1) % 3
+                            },
+                            Term.Key.Down => {
+                                if st.pane == 0 && st.pkg_sel + 1 < len(st.flake_pkgs) { st.pkg_sel += 1 }
+                                if st.pane == 1 && st.snap_sel + 1 < len(st.snapshots) { st.snap_sel += 1 }
+                                if st.pane == 2 && st.hit_sel + 1 < len(st.hits) { st.hit_sel += 1 }
+                            },
+                            Term.Key.Up => {
+                                if st.pane == 0 && st.pkg_sel > 0 { st.pkg_sel -= 1 }
+                                if st.pane == 1 && st.snap_sel > 0 { st.snap_sel -= 1 }
+                                if st.pane == 2 && st.hit_sel > 0 { st.hit_sel -= 1 }
+                            },
+                            Term.Key.Enter => {
+                                if st.pane == 2 && st.right_mode == "search" && len(st.hits) > 0 && st.hit_sel < len(st.hits) {
+                                    let attr = st.hits[st.hit_sel].attr
+                                    match NixOps.add_packages!(st.dir, [attr]) {
+                                        Result.Ok(_) => {
+                                            st = reload_state!(st)
+                                            st.status = "Added '" + attr + "' to flake.nix"
+                                            st.status_kind = "ok"
+                                        },
+                                        Result.Err(e) => {
+                                            st.status = "add error: " + e
+                                            st.status_kind = "err"
+                                        },
+                                    }
+                                } else if st.pane == 0 && len(st.flake_pkgs) > 0 && st.pkg_sel < len(st.flake_pkgs) {
+                                    st.query = st.flake_pkgs[st.pkg_sel]
+                                    st.right_mode = "search"
+                                    st = reload_state!(st)
+                                }
+                            },
+                            Term.Key.Char(ch) => {
+                                if ch == "q" {
+                                    break
+                                } else if ch == "1" {
+                                    st.pane = 0
+                                } else if ch == "2" {
+                                    st.pane = 1
+                                } else if ch == "3" {
+                                    st.pane = 2
+                                    st.right_mode = "search"
+                                } else if ch == "/" {
+                                    st.pane = 2
+                                    st.right_mode = "search"
+                                    st.searching = true
+                                    st.status = "Live SIMD search: type a binary (wasm-ld), header (sqlite3.h), or package name..."
+                                    st.status_kind = "muted"
+                                } else if ch == "j" {
+                                    if st.pane == 0 && st.pkg_sel + 1 < len(st.flake_pkgs) { st.pkg_sel += 1 }
+                                    if st.pane == 1 && st.snap_sel + 1 < len(st.snapshots) { st.snap_sel += 1 }
+                                    if st.pane == 2 && st.hit_sel + 1 < len(st.hits) { st.hit_sel += 1 }
+                                } else if ch == "k" {
+                                    if st.pane == 0 && st.pkg_sel > 0 { st.pkg_sel -= 1 }
+                                    if st.pane == 1 && st.snap_sel > 0 { st.snap_sel -= 1 }
+                                    if st.pane == 2 && st.hit_sel > 0 { st.hit_sel -= 1 }
+                                } else if ch == "i" {
+                                    match NixOps.init_flake!(st.dir, false) {
+                                        Result.Ok(pair) => {
+                                            st = reload_state!(st)
+                                            st.status = "Generated flake.nix (" + Conv.i64_to_str(len(pair.0.recommended_pkgs)) + " pkgs detected)"
+                                            st.status_kind = "ok"
+                                        },
+                                        Result.Err(e) => {
+                                            st.status = e
+                                            st.status_kind = "warn"
+                                        },
+                                    }
+                                } else if ch == "a" {
+                                    if len(st.hits) > 0 && st.hit_sel < len(st.hits) {
+                                        let attr = st.hits[st.hit_sel].attr
+                                        match NixOps.add_packages!(st.dir, [attr]) {
+                                            Result.Ok(added) => {
+                                                if len(st.query) > 0 {
+                                                    let _ = Store.teach_package!(st.dir, st.query, attr)
+                                                }
+                                                st = reload_state!(st)
+                                                st.status = if len(added) > 0 { "Added '" + attr + "' to flake.nix (previous flake snapshotted)" } else { "'" + attr + "' is already in flake.nix" }
+                                                st.status_kind = "ok"
+                                            },
+                                            Result.Err(e) => {
+                                                st.status = "add error: " + e
+                                                st.status_kind = "err"
+                                            },
+                                        }
+                                    }
+                                } else if ch == "d" {
+                                    if st.pane == 0 && len(st.flake_pkgs) > 0 && st.pkg_sel < len(st.flake_pkgs) {
+                                        let attr = st.flake_pkgs[st.pkg_sel]
+                                        match NixOps.remove_packages!(st.dir, [attr]) {
+                                            Result.Ok(_) => {
+                                                st = reload_state!(st)
+                                                st.status = "Removed '" + attr + "' from flake.nix (snapshot saved)"
+                                                st.status_kind = "warn"
+                                            },
+                                            Result.Err(e) => {
+                                                st.status = "remove error: " + e
+                                                st.status_kind = "err"
+                                            },
+                                        }
+                                    }
+                                } else if ch == "r" {
+                                    if len(st.snapshots) > 0 && st.snap_sel < len(st.snapshots) {
+                                        let sid = st.snapshots[st.snap_sel].id
+                                        match NixOps.rollback_snapshot!(st.dir, sid) {
+                                            Result.Ok(sn) => {
+                                                st = reload_state!(st)
+                                                st.status = "Rolled back flake.nix + flake.lock to snapshot #" + Conv.i64_to_str(sn.id) + " (" + sn.label + ")"
+                                                st.status_kind = "ok"
+                                            },
+                                            Result.Err(e) => {
+                                                st.status = "rollback error: " + e
+                                                st.status_kind = "err"
+                                            },
+                                        }
+                                    }
+                                } else if ch == "c" {
+                                    st.pane = 2
+                                    st.right_mode = "cache"
+                                    st.status = "Running Pre-Flight Cache Radar (querying cache.nixos.org in parallel)..."
+                                    st.status_kind = "muted"
+                                    prev = Term.present!(sess, prev, render_tui(st, sz.cols, sz.rows))?
+                                    match Cache.check_flake_cache!(st.dir, ".#", false) {
+                                        Result.Ok(rep) => {
+                                            var lines: [str] = [
+                                                "Target: " + rep.target + "  (" + Conv.i64_to_str(rep.elapsed_ms) + "ms)",
+                                                "------------------------------------------------------------",
+                                                "  ok   " + Conv.i64_to_str(rep.local_count) + " already in /nix/store (0s)",
+                                                "  dl   " + Conv.i64_to_str(rep.cached_count) + " cached on cache.nixos.org (" + fmt_mb(rep.download_bytes) + ")",
+                                                "  MISS " + Conv.i64_to_str(rep.miss_count) + " cache misses (will compile locally!)",
+                                                "  size " + fmt_mb(rep.closure_bytes) + " closure (delta: " + fmt_mb(rep.delta_bytes) + ")",
+                                                "",
+                                            ]
+                                            if len(rep.misses) > 0 {
+                                                lines = push(lines, "Cache misses (! will build from source):")
+                                                var mi = 0
+                                                while mi < len(rep.misses) && mi < 6 {
+                                                    lines = push(lines, "  ! " + rep.misses[mi].name)
+                                                    mi += 1
+                                                }
+                                                lines = push(lines, "")
+                                            }
+                                            if len(rep.largest) > 0 {
+                                                lines = push(lines, "Largest items in closure:")
+                                                for lg in rep.largest {
+                                                    lines = push(lines, "  · " + fmt_mb(lg.nar_bytes) + "  " + lg.name)
+                                                }
+                                            }
+                                            st.cache_lines = lines
+                                            st.status = "Cache radar done in " + Conv.i64_to_str(rep.elapsed_ms) + "ms (" + Conv.i64_to_str(rep.miss_count) + " cache misses)"
+                                            st.status_kind = if rep.miss_count > 0 { "warn" } else { "ok" }
+                                        },
+                                        Result.Err(e) => {
+                                            st.cache_lines = ["! Cache check failed:", e]
+                                            st.status = "Cache check failed — see pane [3]"
+                                            st.status_kind = "err"
+                                        },
+                                    }
+                                } else if ch == "u" {
+                                    st.pane = 2
+                                    st.right_mode = "vet"
+                                    st.status = "Vetting `nix flake update` (dry-run; will restore flake.lock)..."
+                                    st.status_kind = "muted"
+                                    prev = Term.present!(sess, prev, render_tui(st, sz.cols, sz.rows))?
+                                    match NixOps.vet_flake_update!(st.dir, false) {
+                                        Result.Ok(v) => {
+                                            var lines: [str] = [v.message, ""]
+                                            for d in v.diffs {
+                                                if d.status == "updated" {
+                                                    lines = push(lines, "  updated   " + d.name + ": " + d.old_rev + " -> " + d.new_rev)
+                                                } else if d.status == "added" {
+                                                    lines = push(lines, "  added     " + d.name + ": " + d.new_rev)
+                                                } else {
+                                                    lines = push(lines, "  unchanged " + d.name + ": " + d.new_rev)
+                                                }
+                                            }
+                                            lines = push(lines, "")
+                                            lines = push(lines, "Press 'U' (Shift+u) to apply this update and keep flake.lock.")
+                                            st.vet_lines = lines
+                                            st.status = v.message
+                                            st.status_kind = if v.changed_count > 0 { "warn" } else { "ok" }
+                                        },
+                                        Result.Err(e) => {
+                                            st.vet_lines = ["! Vet failed:", e]
+                                            st.status = "Vet update failed"
+                                            st.status_kind = "err"
+                                        },
+                                    }
+                                } else if ch == "U" {
+                                    st.pane = 2
+                                    st.right_mode = "vet"
+                                    st.status = "Applying `nix flake update` (snapshot saved first)..."
+                                    st.status_kind = "muted"
+                                    prev = Term.present!(sess, prev, render_tui(st, sz.cols, sz.rows))?
+                                    match NixOps.vet_flake_update!(st.dir, true) {
+                                        Result.Ok(v) => {
+                                            st = reload_state!(st)
+                                            var lines: [str] = [v.message, ""]
+                                            for d in v.diffs {
+                                                lines = push(lines, "  " + d.status + "  " + d.name + ": " + d.old_rev + " -> " + d.new_rev)
+                                            }
+                                            st.vet_lines = lines
+                                            st.status = v.message
+                                            st.status_kind = "ok"
+                                        },
+                                        Result.Err(e) => {
+                                            st.vet_lines = ["! Update failed:", e]
+                                            st.status = "Update failed"
+                                            st.status_kind = "err"
+                                        },
+                                    }
+                                } else if ch == "s" {
+                                    st.status = "Syncing realized Nix devShell into sh2.toml [profiles.nix]..."
+                                    st.status_kind = "muted"
+                                    prev = Term.present!(sess, prev, render_tui(st, sz.cols, sz.rows))?
+                                    match NixOps.sync_sh2_profile!(st.dir) {
+                                        Result.Ok(sr) => {
+                                            st.status = "Synced " + Conv.i64_to_str(sr.nix_path_count) + " Nix store PATH entries into " + sr.sh2_path
+                                            st.status_kind = "ok"
+                                        },
+                                        Result.Err(e) => {
+                                            st.status = "sh2-sync failed: " + e
+                                            st.status_kind = "err"
+                                        },
+                                    }
+                                }
+                            },
+                            _ => {},
+                        }
+                    },
+                    _ => {},
+                }
+            },
+        }
+    }
+    return Result.Ok(true)
+}

@@ -1,0 +1,292 @@
+import std.Buf
+import std.Map
+import std.Math
+import std.Ml
+import std.Ml.Ncm
+import std.Str
+
+// 100% Pure Offline Nixpkgs Binary / Header / Library Catalog & 256-dim F32x4 SIMD Index.
+pub const DIM: i64 = 256
+pub const RANK: i64 = 32
+
+pub struct PkgEntry {
+    attr: str,
+    bins: str,     // space-separated CLI binaries provided
+    libs: str,     // space-separated headers / .so / .dylib / pkg-config names
+    category: str,
+    summary: str,
+    source: str,   // "curated", "store", or "nixpkgs"
+}
+
+pub struct PkgHit {
+    attr: str,
+    bins: str,
+    libs: str,
+    category: str,
+    summary: str,
+    source: str,
+    score: f64,
+    match_reason: str,
+}
+
+fn mk(attr: str, bins: str, libs: str, cat: str, summary: str) -> PkgEntry {
+    return PkgEntry {
+        attr: attr,
+        bins: bins,
+        libs: libs,
+        category: cat,
+        summary: summary,
+        source: "curated",
+    }
+}
+
+// High-signal curated catalog mapping real binaries, C headers, and shared libs -> exact nixpkgs attrs.
+pub fn curated_catalog() -> [PkgEntry] {
+    return [
+        // Compilers, linkers & systems toolchains
+        mk("clang", "clang clang++ cpp", "libclang", "cc", "LLVM C/C++ compiler"),
+        mk("gcc", "gcc g++ cc", "libgcc libstdc++", "cc", "GNU C/C++ compiler collection"),
+        mk("lld", "lld ld.lld wasm-ld lld-link", "wasm32 linker", "cc", "LLVM linker including wasm-ld for wasm32"),
+        mk("llvm", "llc opt llvm-as llvm-dis llvm-objdump llvm-ar", "libLLVM", "cc", "LLVM compiler tools & IR utilities"),
+        mk("odin", "odin", "odin-lang", "lang", "Odin systems programming language"),
+        mk("zig", "zig", "zig-lang", "lang", "Zig compiler and build toolchain"),
+        mk("rustc", "rustc rustdoc", "rust", "lang", "Rust compiler"),
+        mk("cargo", "cargo", "rust crates", "lang", "Rust package manager and build tool"),
+        mk("rust-analyzer", "rust-analyzer", "rust lsp", "lang", "Rust language server"),
+        mk("clippy", "cargo-clippy clippy-driver", "rust lint", "lang", "Rust linter"),
+        mk("rustfmt", "rustfmt cargo-fmt", "rust format", "lang", "Rust code formatter"),
+        mk("go", "go gofmt", "golang", "lang", "Go programming language compiler"),
+        mk("gopls", "gopls", "go lsp", "lang", "Go language server"),
+        mk("nodejs_22", "node npm npx", "javascript typescript v8", "lang", "Node.js 22 LTS runtime"),
+        mk("bun", "bun bunx", "javascript typescript bundler", "lang", "Fast all-in-one JavaScript runtime"),
+        mk("deno", "deno", "typescript wasm runtime", "lang", "Secure TypeScript/JS runtime"),
+        mk("pnpm", "pnpm pnpx", "node package manager", "lang", "Fast disk-efficient Node package manager"),
+        mk("typescript", "tsc tsserver", "ts typecheck", "lang", "TypeScript compiler"),
+        mk("python312", "python python3 pip", "libpython3.12", "lang", "Python 3.12 interpreter"),
+        mk("uv", "uv uvx", "python pip venv", "lang", "Ultra-fast Python package & project manager"),
+        mk("ruff", "ruff", "python lint format", "lang", "Fast Python linter and formatter"),
+        mk("pyright", "pyright pyright-langserver", "python lsp", "lang", "Static type checker for Python"),
+        mk("elixir", "elixir iex mix", "beam erlang", "lang", "Elixir functional language on BEAM"),
+        mk("jdk21", "java javac jar", "jvm", "lang", "OpenJDK 21 development kit"),
+        mk("lua", "lua luac", "liblua lua.h", "lang", "Lua scripting language"),
+        mk("ruby", "ruby gem irb", "libruby", "lang", "Ruby interpreter"),
+
+        // Build systems & C/C++ libraries (.dev headers & .so mappings!)
+        mk("pkg-config", "pkg-config", "pkgconfig .pc", "build", "Helper tool to pass include & lib flags to compilers"),
+        mk("cmake", "cmake ctest cpack", "CMakeLists.txt", "build", "Cross-platform C/C++ build system"),
+        mk("ninja", "ninja", "build.ninja", "build", "Small fast build system"),
+        mk("gnumake", "make", "Makefile", "build", "GNU Make build automation"),
+        mk("autoconf", "autoconf autoreconf", "configure.ac", "build", "GNU Autoconf"),
+        mk("sqlite", "sqlite3", "libsqlite3.so libsqlite3.dylib", "db", "SQLite CLI & shared library"),
+        mk("sqlite.dev", "sqlite3", "sqlite3.h sqlite3.pc -lsqlite3 libsqlite3", "lib", "SQLite C development headers (sqlite3.h)"),
+        mk("openssl", "openssl", "libssl.so libcrypto.so", "sec", "OpenSSL CLI & TLS runtime libs"),
+        mk("openssl.dev", "openssl", "openssl/ssl.h openssl/evp.h openssl.pc -lssl -lcrypto", "lib", "OpenSSL C headers for TLS/crypto builds"),
+        mk("zlib.dev", "", "zlib.h zlib.pc -lz libz.so", "lib", "zlib compression C headers & library"),
+        mk("curl", "curl", "libcurl.so", "net", "HTTP/URL transfer CLI and library"),
+        mk("curl.dev", "curl-config", "curl/curl.h libcurl.pc -lcurl", "lib", "libcurl C development headers"),
+        mk("postgresql", "psql pg_dump initdb postgres", "libpq.so libpq-fe.h -lpq", "db", "PostgreSQL client, server & libpq"),
+        mk("redis", "redis-cli redis-server", "redis cache", "db", "Redis in-memory data store"),
+        mk("duckdb", "duckdb", "libduckdb duckdb.h", "db", "In-process analytical SQL database"),
+        mk("libxml2.dev", "xml2-config", "libxml/parser.h libxml-2.0.pc -lxml2", "lib", "XML C parser headers"),
+        mk("libffi.dev", "", "ffi.h libffi.pc -lffi libffi.so", "lib", "Foreign Function Interface C headers"),
+        mk("protobuf", "protoc", "google/protobuf libprotobuf", "lib", "Protocol Buffers compiler and runtime"),
+
+        // Graphics, audio, GPU, media
+        mk("raylib", "", "raylib.h raylib.pc -lraylib libraylib.so", "gfx", "Simple C game & 3D graphics library"),
+        mk("glfw", "", "GLFW/glfw3.h glfw3.pc -lglfw libglfw.so", "gfx", "OpenGL/Vulkan window & input library"),
+        mk("SDL2", "sdl2-config", "SDL2/SDL.h sdl2.pc -lSDL2 libSDL2.so", "gfx", "Simple DirectMedia Layer 2"),
+        mk("libGL", "", "GL/gl.h gl.pc -lGL libGL.so", "gfx", "OpenGL dispatch library & headers"),
+        mk("mesa", "glxinfo", "libEGL.so libGL.so vulkan", "gfx", "Open-source OpenGL/Vulkan drivers"),
+        mk("vulkan-loader", "vulkaninfo", "libvulkan.so -lvulkan", "gfx", "Vulkan ICD loader"),
+        mk("vulkan-headers", "", "vulkan/vulkan.h", "gfx", "Vulkan C/C++ API headers"),
+        mk("ffmpeg", "ffmpeg ffprobe ffplay", "libavcodec libavformat", "media", "Audio/video converter & stream processor"),
+        mk("imagemagick", "magick convert identify", "libMagickCore", "media", "Image manipulation CLI"),
+        mk("graphviz", "dot neato", "libgvc", "media", "Graph visualization tools"),
+
+        // Modern CLI & dev workflow staples
+        mk("git", "git", "vcs", "cli", "Distributed version control"),
+        mk("gh", "gh", "github cli pr issue", "cli", "GitHub official CLI"),
+        mk("ripgrep", "rg", "grep search regex", "cli", "Ultra-fast recursive regex search"),
+        mk("fd", "fd", "find files", "cli", "Fast user-friendly alternative to find"),
+        mk("fzf", "fzf", "fuzzy finder", "cli", "Command-line fuzzy finder"),
+        mk("jq", "jq", "json query", "cli", "Command-line JSON processor"),
+        mk("yq-go", "yq", "yaml toml query", "cli", "Portable YAML/JSON/XML processor"),
+        mk("bat", "bat", "cat syntax highlight", "cli", "Cat clone with syntax highlighting"),
+        mk("eza", "eza", "ls tree", "cli", "Modern replacement for ls"),
+        mk("lazygit", "lazygit", "git tui", "cli", "Simple terminal UI for git"),
+        mk("delta", "delta", "git diff", "cli", "Syntax-highlighting pager for git diffs"),
+        mk("tmux", "tmux", "terminal multiplexer", "cli", "Terminal multiplexer"),
+        mk("direnv", "direnv", "envrc nix-direnv", "cli", "Per-directory environment loader"),
+        mk("nix-direnv", "", "use_flake direnv cache", "nix", "Fast persistent use_flake implementation for direnv"),
+        mk("nil", "nil", "nix lsp", "nix", "Nix Language Server"),
+        mk("nixfmt-rfc-style", "nixfmt", "nix format", "nix", "Official Nix code formatter (RFC 166)"),
+        mk("nix-tree", "nix-tree", "closure size inspect", "nix", "Interactively browse Nix store dependency graphs"),
+        mk("nvd", "nvd", "nix closure diff", "nix", "Nix/NixOS package version diff tool"),
+        mk("just", "just", "justfile task runner", "cli", "Handy command runner"),
+        mk("watchexec", "watchexec", "file watcher", "cli", "Execute commands in response to file modifications"),
+        mk("hyperfine", "hyperfine", "benchmark cli", "cli", "Command-line benchmarking tool"),
+        mk("httpie", "http https", "http client", "net", "User-friendly HTTP client"),
+        mk("websocat", "websocat", "websocket cli", "net", "Netcat-like CLI for WebSockets"),
+        mk("strace", "strace", "syscall trace debug", "debug", "Linux system call tracer"),
+        mk("gdb", "gdb", "debugger", "debug", "GNU symbolic debugger"),
+        mk("lldb", "lldb", "llvm debugger", "debug", "LLVM symbolic debugger"),
+        mk("valgrind", "valgrind", "memory leak profiler", "debug", "Memory error detector & profiler"),
+        mk("playwright-driver", "playwright", "chromium browser test", "web", "Browser automation runtime"),
+        mk("caddy", "caddy", "http reverse proxy tls", "net", "Fast automatic-HTTPS web server"),
+        mk("docker-client", "docker", "containers", "ops", "Docker CLI client"),
+        mk("kubectl", "kubectl", "kubernetes k8s", "ops", "Kubernetes CLI"),
+        mk("terraform", "terraform", "iac hcl", "ops", "Infrastructure as code tool"),
+        mk("awscli2", "aws", "amazon s3 ec2", "ops", "AWS Command Line Interface v2"),
+        mk("flyctl", "fly flyctl", "fly.io deploy", "ops", "Fly.io deployment CLI"),
+        mk("tailscale", "tailscale", "vpn mesh", "net", "Zero-config WireGuard mesh VPN"),
+        mk("age", "age age-keygen", "encrypt secrets", "sec", "Simple modern file encryption"),
+        mk("sops", "sops", "secrets yaml json", "sec", "Editor of encrypted files"),
+        mk("tree-sitter", "tree-sitter", "ast parser grammar", "lang", "Incremental parsing system CLI"),
+    ]
+}
+
+// Encode a PkgEntry into a 256-dim unit concept vector for F32x4 SIMD scoring.
+@unchecked
+@fast_math
+pub fn encode_pkg(dst: F32Buf, base: i64, p: PkgEntry) {
+    Ml.vec_zero(dst, base, DIM)
+    let attr_lo = Str.lower(p.attr)
+    Ml.hash_token(dst, base, DIM, attr_lo, 2.8, 2166136261)
+    for t in Ml.tokenize(p.attr, 16) {
+        Ml.hash_token(dst, base, DIM, t, 2.2, 2166136261)
+        let tl = len(t)
+        if tl >= 4 {
+            var g = 0
+            while g + 3 <= tl {
+                Ml.hash_token(dst, base, DIM, Str.substr(t, g, 3), 0.35, 2654435761)
+                g += 1
+            }
+        }
+    }
+    for b in Str.split(Str.lower(p.bins), " ") {
+        let bt = Str.trim(b)
+        if len(bt) >= 2 {
+            Ml.hash_token(dst, base, DIM, "bin:" + bt, 3.0, 1315423911)
+            Ml.hash_token(dst, base, DIM, bt, 2.2, 2166136261)
+        }
+    }
+    for l in Str.split(Str.lower(p.libs), " ") {
+        let lt = Str.trim(l)
+        if len(lt) >= 2 {
+            Ml.hash_token(dst, base, DIM, "lib:" + lt, 2.6, 1315423911)
+            Ml.hash_token(dst, base, DIM, lt, 1.8, 2166136261)
+            for sub in Ml.tokenize(lt, 8) {
+                Ml.hash_token(dst, base, DIM, sub, 1.2, 2166136261)
+            }
+        }
+    }
+    for s in Ml.tokenize(p.summary + " " + p.category, 32) {
+        Ml.hash_token(dst, base, DIM, s, 0.9, 2166136261)
+    }
+    Ml.vec_norm(dst, base, DIM)
+}
+
+@unchecked
+@fast_math
+pub fn encode_query(dst: F32Buf, base: i64, query: str) {
+    Ml.vec_zero(dst, base, DIM)
+    let qlo = Str.lower(Str.trim(query))
+    if len(qlo) >= 2 {
+        Ml.hash_token(dst, base, DIM, qlo, 2.6, 2166136261)
+        Ml.hash_token(dst, base, DIM, "bin:" + qlo, 2.8, 1315423911)
+        Ml.hash_token(dst, base, DIM, "lib:" + qlo, 2.4, 1315423911)
+    }
+    for t in Ml.tokenize(query, 24) {
+        Ml.hash_token(dst, base, DIM, t, 1.8, 2166136261)
+        Ml.hash_token(dst, base, DIM, "bin:" + t, 1.4, 1315423911)
+        let tl = len(t)
+        if tl >= 4 {
+            var g = 0
+            while g + 3 <= tl {
+                Ml.hash_token(dst, base, DIM, Str.substr(t, g, 3), 0.30, 2654435761)
+                g += 1
+            }
+        }
+    }
+    Ml.vec_norm(dst, base, DIM)
+}
+
+// Fast hybrid exact-binary/header/attr + F32x4 SIMD NCM ranking across catalog + local /nix/store entries.
+@unchecked
+@fast_math
+pub fn search_catalog(brain: Ncm.Brain, entries: [PkgEntry], bank: F32Buf, query: str, top_k: i64) -> [PkgHit] {
+    let n = len(entries)
+    if n == 0 {
+        return []
+    }
+    let qlo = Str.lower(Str.trim(query))
+    let qvec = Buf.f32_new(DIM)
+    encode_query(qvec, 0, query)
+    Ncm.forward(brain, qvec, 0)
+    let ncm_scores = Buf.f32_new(n)
+    Ncm.score_bank(brain, bank, n, ncm_scores)
+
+    let fused = Buf.f32_new(n)
+    var reasons: [str] = []
+    for i in n {
+        let p = entries[i]
+        let alo = Str.lower(p.attr)
+        let blo = " " + Str.lower(p.bins) + " "
+        let llo = " " + Str.lower(p.libs) + " "
+        let slo = Str.lower(p.summary)
+        var boost = 0.0
+        var rsn = "semantic"
+        if len(qlo) > 0 {
+            if alo == qlo {
+                boost = 2.0
+                rsn = "exact attr"
+            } else if Str.contains(blo, " " + qlo + " ") {
+                boost = 1.85
+                rsn = "provides bin '" + qlo + "'"
+            } else if Str.contains(llo, " " + qlo + " ") || (len(qlo) >= 3 && Str.contains(llo, qlo)) {
+                boost = 1.65
+                rsn = "provides lib/header"
+            } else if Str.starts_with(alo, qlo) {
+                boost = 1.1
+                rsn = "attr prefix"
+            } else if Str.contains(blo, qlo) {
+                boost = 0.95
+                rsn = "bin match"
+            } else if Str.contains(slo, qlo) {
+                boost = 0.55
+                rsn = "description"
+            }
+        }
+        fused[i] = ncm_scores[i] + boost
+        reasons = push(reasons, rsn)
+    }
+
+    let want = Math.min_i64(if top_k <= 0 { 8 } else { top_k }, n)
+    var out: [PkgHit] = []
+    var used: Map<i64, bool> = Map.new()
+    for _k in want {
+        var best_i = -1
+        var best_s = -1000000.0
+        for i in n {
+            if !Map.has(used, i) && fused[i] > best_s {
+                best_s = fused[i]
+                best_i = i
+            }
+        }
+        if best_i >= 0 {
+            used = Map.set(used, best_i, true)
+            let p = entries[best_i]
+            out = push(out, PkgHit {
+                attr: p.attr,
+                bins: p.bins,
+                libs: p.libs,
+                category: p.category,
+                summary: p.summary,
+                source: p.source,
+                score: fused[best_i],
+                match_reason: reasons[best_i],
+            })
+        }
+    }
+    return out
+}

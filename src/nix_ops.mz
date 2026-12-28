@@ -1,0 +1,395 @@
+import std.Conv
+import std.Fs
+import std.Json
+import std.Map
+import std.Os
+import std.Str
+import src.core.doctor as Doc
+import src.core.flake as Flake
+import src.store as Store
+
+// Imperative Nix & Repo Operations:
+// - Repo scanner (reads directory + C #includes)
+// - Safe flake.nix init / add / remove (auto-snapshots to .wanix/wanix.db before every mutation!)
+// - Rollback to any saved snapshot
+// - Doctor runner (--fix auto-runs `git add` on untracked flake files or patches SRI hashes!)
+// - Safe `flake.lock` update vetting (preview input commit diffs before keeping!)
+// - `sh2-sync`: realizes `nix print-dev-env --json` and writes `[profiles.nix]` into `sh2.toml`!
+
+pub struct VetResult {
+    changed_count: i64,
+    diffs: [Flake.LockInputDiff],
+    kept: bool,
+    message: str,
+}
+
+pub struct Sh2SyncResult {
+    sh2_path: str,
+    nix_path_count: i64,
+    extra_vars: [str],
+}
+
+pub struct DoctorRunResult {
+    exit_code: i64,
+    stdout: str,
+    stderr: str,
+    diagnosis: Doc.Diagnosis,
+    auto_fixed: bool,
+    fix_note: str,
+}
+
+fn dir_basename(path: str) -> str {
+    let t = Str.trim(path)
+    var i = len(t) - 1
+    while i > 0 && Str.byte_at(t, i) == 47 {
+        i -= 1
+    }
+    let clean = Str.substr(t, 0, i + 1)
+    var slash = len(clean) - 1
+    while slash >= 0 && Str.byte_at(clean, slash) != 47 {
+        slash -= 1
+    }
+    if slash >= 0 && slash + 1 < len(clean) {
+        return Str.substr(clean, slash + 1, len(clean) - slash - 1)
+    }
+    return "project"
+}
+
+// Scan a real repo directory for manifests + C #include headers.
+pub fn scan_repo!(project_dir: str) -> Flake.ScanResult {
+    var files: [str] = []
+    var headers: [str] = []
+    match Fs.read_dir!(project_dir) {
+        Result.Ok(entries) => {
+            for e in entries {
+                files = push(files, e)
+                if Str.ends_with(e, ".c") || Str.ends_with(e, ".h") {
+                    match Fs.read_file!(project_dir + "/" + e) {
+                        Result.Ok(txt) => {
+                            for line in Str.lines(txt) {
+                                if Str.contains(line, "#include") {
+                                    headers = push(headers, line)
+                                }
+                            }
+                        },
+                        Result.Err(_) => {},
+                    }
+                }
+            }
+        },
+        Result.Err(_) => {},
+    }
+    // Also peek inside src/ and runtime/ for *.odin and C #include headers
+    for sub in ["src", "runtime"] {
+        let sdir = project_dir + "/" + sub
+        if Fs.is_dir!(sdir) {
+            match Fs.read_dir!(sdir) {
+                Result.Ok(entries) => {
+                    for e in entries {
+                        files = push(files, e)
+                        if Str.ends_with(e, ".c") || Str.ends_with(e, ".h") {
+                            match Fs.read_file!(sdir + "/" + e) {
+                                Result.Ok(txt) => {
+                                    var ln = 0
+                                    for line in Str.lines(txt) {
+                                        if Str.contains(line, "#include") {
+                                            headers = push(headers, line)
+                                        }
+                                        ln += 1
+                                        if ln > 40 { break }
+                                    }
+                                },
+                                Result.Err(_) => {},
+                            }
+                        }
+                    }
+                },
+                Result.Err(_) => {},
+            }
+        }
+    }
+    return Flake.scan_repo_files(files, headers)
+}
+
+pub fn read_flake_nix!(project_dir: str) -> str {
+    match Fs.read_file!(project_dir + "/flake.nix") {
+        Result.Ok(s) => return s,
+        Result.Err(_) => return "",
+    }
+}
+
+pub fn read_flake_lock!(project_dir: str) -> str {
+    match Fs.read_file!(project_dir + "/flake.lock") {
+        Result.Ok(s) => return s,
+        Result.Err(_) => return "",
+    }
+}
+
+// Snapshot current flake.nix + flake.lock into .wanix/wanix.db before any edit!
+pub fn snapshot_current!(project_dir: str, label: str) {
+    let fnix = read_flake_nix!(project_dir)
+    if len(fnix) == 0 {
+        return
+    }
+    let flock = read_flake_lock!(project_dir)
+    match Store.open_store!(project_dir) {
+        Result.Ok(db) => {
+            let cs = Store.get_meta!(db, "last_closure_bytes", "0")
+            let cb = if Str.is_i64(cs) { Str.parse_i64(cs) } else { 0 }
+            Store.save_snapshot!(db, label, fnix, flock, cb)
+        },
+        Result.Err(_) => {},
+    }
+}
+
+// Auto-generate a clean, standard multi-system flake.nix from repo detection.
+pub fn init_flake!(project_dir: str, force: bool) -> Result<(Flake.ScanResult, str), str> {
+    let fpath = project_dir + "/flake.nix"
+    if Fs.exists!(fpath) && !force {
+        return Result.Err("flake.nix already exists (pass --force to overwrite)")
+    }
+    if Fs.exists!(fpath) {
+        snapshot_current!(project_dir, "before init --force")
+    }
+    let scan = scan_repo!(project_dir)
+    let name = dir_basename(project_dir)
+    let nix_src = Flake.generate_flake_nix(name, scan.recommended_pkgs)
+    let _ = Fs.write_file!(fpath, nix_src)?
+    snapshot_current!(project_dir, "init (" + Conv.i64_to_str(len(scan.recommended_pkgs)) + " pkgs)")
+    return Result.Ok((scan, fpath))
+}
+
+pub fn add_packages!(project_dir: str, pkgs: [str]) -> Result<[str], str> {
+    let fpath = project_dir + "/flake.nix"
+    if !Fs.exists!(fpath) {
+        let name = dir_basename(project_dir)
+        let nix_src = Flake.generate_flake_nix(name, pkgs)
+        let _ = Fs.write_file!(fpath, nix_src)?
+        snapshot_current!(project_dir, "create + add " + Str.join(pkgs, ", "))
+        return Result.Ok(pkgs)
+    }
+    let cur = Fs.read_file!(fpath)?
+    snapshot_current!(project_dir, "before add " + Str.join(pkgs, ", "))
+    let res = Flake.add_flake_packages(cur, pkgs)?
+    let _ = Fs.write_file!(fpath, res.0)?
+    return Result.Ok(res.1)
+}
+
+pub fn remove_packages!(project_dir: str, pkgs: [str]) -> Result<[str], str> {
+    let fpath = project_dir + "/flake.nix"
+    let cur = Fs.read_file!(fpath)?
+    snapshot_current!(project_dir, "before remove " + Str.join(pkgs, ", "))
+    let res = Flake.remove_flake_packages(cur, pkgs)?
+    let _ = Fs.write_file!(fpath, res.0)?
+    return Result.Ok(res.1)
+}
+
+pub fn rollback_snapshot!(project_dir: str, snap_id: i64) -> Result<Store.Snapshot, str> {
+    let db = Store.open_store!(project_dir)?
+    let snap = if snap_id > 0 {
+        match Store.get_snapshot!(db, snap_id) {
+            Option.Some(s) => s,
+            Option.None => return Result.Err("snapshot #" + Conv.i64_to_str(snap_id) + " not found"),
+        }
+    } else {
+        let all = Store.list_snapshots!(db, 1)
+        if len(all) == 0 {
+            return Result.Err("no snapshots saved yet in .wanix/wanix.db")
+        }
+        all[0]
+    }
+    let _ = Fs.write_file!(project_dir + "/flake.nix", snap.flake_nix)?
+    if len(snap.flake_lock) > 0 {
+        let _ = Fs.write_file!(project_dir + "/flake.lock", snap.flake_lock)?
+    }
+    return Result.Ok(snap)
+}
+
+// Run a Nix command under the Error Doctor; if auto_fix is true, automatically fixes
+// untracked git flake files (`git add`) or SRI hash mismatches in flake.nix and retries once!
+pub fn run_doctor!(project_dir: str, cmd: str, args: [str], auto_fix: bool) -> Result<DoctorRunResult, str> {
+    let spec = Os.cmd(cmd, args) |> Os.with_cwd(project_dir)
+    let out = Os.exec_with!(spec)?
+    if out.status == 0 {
+        return Result.Ok(DoctorRunResult {
+            exit_code: 0,
+            stdout: out.stdout,
+            stderr: out.stderr,
+            diagnosis: Doc.Diagnosis {
+                kind: "ok",
+                title: "Command Succeeded",
+                explanation: "No Nix errors detected.",
+                fix_cmd: "",
+                suggested_pkgs: [],
+                old_hash: "",
+                new_hash: "",
+                untracked_path: "",
+                auto_fixable: false,
+            },
+            auto_fixed: false,
+            fix_note: "",
+        })
+    }
+
+    let diag = Doc.diagnose_error(out.stderr + "\n" + out.stdout)
+    var fixed = false
+    var fix_note = ""
+
+    if auto_fix && diag.auto_fixable {
+        if diag.kind == "untracked_file" && len(diag.untracked_path) > 0 {
+            let gspec = Os.cmd("git", ["add", diag.untracked_path]) |> Os.with_cwd(project_dir)
+            match Os.exec_with!(gspec) {
+                Result.Ok(go) => {
+                    if go.status == 0 {
+                        fixed = true
+                        fix_note = "ran `git add " + diag.untracked_path + "`"
+                    }
+                },
+                Result.Err(_) => {},
+            }
+        } else if diag.kind == "sri_hash_mismatch" && len(diag.old_hash) > 0 && len(diag.new_hash) > 0 {
+            let fpath = project_dir + "/flake.nix"
+            match Fs.read_file!(fpath) {
+                Result.Ok(src) => {
+                    match Doc.patch_sri_hash(src, diag.old_hash, diag.new_hash) {
+                        Result.Ok(patched) => {
+                            snapshot_current!(project_dir, "before SRI hash patch")
+                            let _ = Fs.write_file!(fpath, patched)
+                            fixed = true
+                            fix_note = "patched SRI hash in flake.nix (" + diag.old_hash + " -> " + diag.new_hash + ")"
+                        },
+                        Result.Err(_) => {},
+                    }
+                },
+                Result.Err(_) => {},
+            }
+        } else if (diag.kind == "missing_header" || diag.kind == "missing_lib" || diag.kind == "missing_bin") && len(diag.suggested_pkgs) > 0 {
+            match add_packages!(project_dir, diag.suggested_pkgs) {
+                Result.Ok(added) => {
+                    if len(added) > 0 {
+                        fixed = true
+                        fix_note = "added " + Str.join(added, ", ") + " to flake.nix"
+                    }
+                },
+                Result.Err(_) => {},
+            }
+        }
+    }
+
+    if fixed {
+        // Retry command once after auto-fix!
+        let retry = Os.exec_with!(spec)?
+        return Result.Ok(DoctorRunResult {
+            exit_code: retry.status,
+            stdout: retry.stdout,
+            stderr: retry.stderr,
+            diagnosis: diag,
+            auto_fixed: true,
+            fix_note: fix_note,
+        })
+    }
+
+    return Result.Ok(DoctorRunResult {
+        exit_code: out.status,
+        stdout: out.stdout,
+        stderr: out.stderr,
+        diagnosis: diag,
+        auto_fixed: false,
+        fix_note: "",
+    })
+}
+
+// Safely vet a `nix flake update`: snapshots current flake.lock, runs `nix flake update`,
+// computes exact input commit diffs, and optionally reverts unless `apply` is true!
+pub fn vet_flake_update!(project_dir: str, apply: bool) -> Result<VetResult, str> {
+    let fpath = project_dir + "/flake.nix"
+    if !Fs.exists!(fpath) {
+        return Result.Err("no flake.nix found in " + project_dir)
+    }
+    let old_lock = read_flake_lock!(project_dir)
+    snapshot_current!(project_dir, "before flake update")
+
+    let spec = Os.cmd("nix", ["flake", "update"]) |> Os.with_cwd(project_dir)
+    let out = Os.exec_with!(spec)?
+    if out.status != 0 {
+        return Result.Err("nix flake update failed: " + out.stderr)
+    }
+    let new_lock = read_flake_lock!(project_dir)
+    let diffs = Flake.diff_flake_locks(old_lock, new_lock)
+    var changed = 0
+    for d in diffs {
+        if d.status != "unchanged" {
+            changed += 1
+        }
+    }
+    if !apply && len(old_lock) > 0 {
+        // Dry-run vetting mode: restore old flake.lock until user confirms!
+        let _ = Fs.write_file!(project_dir + "/flake.lock", old_lock)
+    }
+    let msg = if changed == 0 {
+        "All flake.lock inputs are already up to date."
+    } else if apply {
+        "Updated " + Conv.i64_to_str(changed) + " flake.lock input(s) (previous lock saved in .wanix snapshot)."
+    } else {
+        "Previewed " + Conv.i64_to_str(changed) + " input update(s) (dry-run; flake.lock restored — pass --apply or press 'U' to keep)."
+    }
+    return Result.Ok(VetResult {
+        changed_count: changed,
+        diffs: diffs,
+        kept: apply,
+        message: msg,
+    })
+}
+
+// Realize `nix print-dev-env --json` and sync hermetic `/nix/store/...` PATH & compiler vars
+// straight into `sh2.toml` `[profiles.nix]`!
+pub fn sync_sh2_profile!(project_dir: str) -> Result<Sh2SyncResult, str> {
+    if !Fs.exists!(project_dir + "/flake.nix") {
+        return Result.Err("no flake.nix found in " + project_dir)
+    }
+    let spec = Os.cmd("nix", ["print-dev-env", "--json"]) |> Os.with_cwd(project_dir)
+    let out = Os.exec_with!(spec)?
+    if out.status != 0 {
+        return Result.Err("nix print-dev-env failed: " + out.stderr)
+    }
+    let root = Json.parse(out.stdout)?
+    let vars = Json.get(root, "variables")
+    if Json.kind(vars) != "object" {
+        return Result.Err("unexpected nix print-dev-env --json format")
+    }
+
+    var nix_path = ""
+    if Json.has(vars, "PATH") {
+        nix_path = Json.as_str(Json.get(Json.get(vars, "PATH"), "value"))
+    }
+    if len(nix_path) == 0 {
+        return Result.Err("nix print-dev-env did not export PATH")
+    }
+
+    var extra_lines: [str] = []
+    var extra_names: [str] = []
+    for k in ["PKG_CONFIG_PATH", "NIX_LDFLAGS", "NIX_CFLAGS_COMPILE", "LD_LIBRARY_PATH"] {
+        if Json.has(vars, k) {
+            let v = Str.trim(Json.as_str(Json.get(Json.get(vars, k), "value")))
+            if len(v) > 0 {
+                extra_lines = push(extra_lines, "env_" + k + " = \"" + Str.replace(v, "\"", "\\\"") + "\"")
+                extra_names = push(extra_names, k)
+            }
+        }
+    }
+
+    let sh2_path = project_dir + "/sh2.toml"
+    let existing = match Fs.read_file!(sh2_path) {
+        Result.Ok(s) => s,
+        Result.Err(_) => "",
+    }
+    let merged = Flake.merge_sh2_nix_profile(existing, nix_path, extra_lines)
+    let _ = Fs.write_file!(sh2_path, merged)?
+
+    let path_parts = Str.split(nix_path, ":")
+    return Result.Ok(Sh2SyncResult {
+        sh2_path: sh2_path,
+        nix_path_count: len(path_parts),
+        extra_vars: extra_names,
+    })
+}

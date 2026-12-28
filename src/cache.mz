@@ -1,0 +1,326 @@
+import std.Conv
+import std.Fs
+import std.Http
+import std.Json
+import std.Map
+import std.Math
+import std.Os
+import std.Str
+import std.Time
+import src.store as Store
+
+// Pre-Flight Cache-Miss & Closure-Bloat Radar!
+// Inspects a flake's derivation graph BEFORE building, checks local /nix/store, and queries
+// cache.nixos.org/<hash>.narinfo in parallel (spawn!) so you know if a 1-line edit will trigger
+// a 20-minute local source compile or bloat your closure by +500 MB.
+pub struct DrvCacheItem {
+    name: str,
+    store_path: str,
+    status: str, // "local", "cached", "miss"
+    download_bytes: i64,
+    nar_bytes: i64,
+}
+
+pub struct CacheReport {
+    target: str,
+    total_paths: i64,
+    local_count: i64,
+    cached_count: i64,
+    miss_count: i64,
+    download_bytes: i64,
+    closure_bytes: i64,
+    prev_closure_bytes: i64,
+    delta_bytes: i64,
+    elapsed_ms: i64,
+    misses: [DrvCacheItem],
+    largest: [DrvCacheItem],
+}
+
+fn store_hash_of(path: str) -> str {
+    if !Str.starts_with(path, "/nix/store/") || len(path) < 44 {
+        return ""
+    }
+    return Str.substr(path, 11, 32)
+}
+
+fn store_label_of(path: str) -> str {
+    if !Str.starts_with(path, "/nix/store/") || len(path) < 45 {
+        return path
+    }
+    return Str.substr(path, 44, len(path) - 44)
+}
+
+// Parse FileSize & NarSize from a cache.nixos.org .narinfo response body.
+fn parse_narinfo_sizes(body: str) -> (i64, i64) {
+    var file_sz = 0
+    var nar_sz = 0
+    for line in Str.lines(body) {
+        if Str.starts_with(line, "FileSize:") {
+            let v = Str.trim(Str.substr(line, 9, len(line) - 9))
+            if Str.is_i64(v) { file_sz = Str.parse_i64(v) }
+        } else if Str.starts_with(line, "NarSize:") {
+            let v = Str.trim(Str.substr(line, 8, len(line) - 8))
+            if Str.is_i64(v) { nar_sz = Str.parse_i64(v) }
+        }
+    }
+    return (file_sz, nar_sz)
+}
+
+// Query cache.nixos.org/<hash>.narinfo for a single store path.
+fn probe_narinfo!(path: str, offline: bool) -> DrvCacheItem {
+    let name = store_label_of(path)
+    if Fs.exists!(path) {
+        return DrvCacheItem {
+            name: name,
+            store_path: path,
+            status: "local",
+            download_bytes: 0,
+            nar_bytes: 0,
+        }
+    }
+    if offline {
+        return DrvCacheItem {
+            name: name,
+            store_path: path,
+            status: "miss",
+            download_bytes: 0,
+            nar_bytes: 0,
+        }
+    }
+    let h = store_hash_of(path)
+    if len(h) != 32 {
+        return DrvCacheItem {
+            name: name,
+            store_path: path,
+            status: "miss",
+            download_bytes: 0,
+            nar_bytes: 0,
+        }
+    }
+    let url = "https://cache.nixos.org/" + h + ".narinfo"
+    let req = Http.request_new("GET", url) |> Http.req_timeout(4000)
+    match Http.send!(req) {
+        Result.Ok(res) => {
+            if res.status == 200 {
+                let sz = parse_narinfo_sizes(res.body)
+                return DrvCacheItem {
+                    name: name,
+                    store_path: path,
+                    status: "cached",
+                    download_bytes: sz.0,
+                    nar_bytes: sz.1,
+                }
+            }
+            return DrvCacheItem {
+                name: name,
+                store_path: path,
+                status: "miss",
+                download_bytes: 0,
+                nar_bytes: 0,
+            }
+        },
+        Result.Err(_) => {
+            return DrvCacheItem {
+                name: name,
+                store_path: path,
+                status: "miss",
+                download_bytes: 0,
+                nar_bytes: 0,
+            }
+        },
+    }
+}
+
+// Extract unique output store paths from `nix derivation show --recursive <target>` JSON.
+fn parse_drv_output_paths(drv_json: str) -> [str] {
+    var out: [str] = []
+    var seen: Map<str, bool> = Map.new()
+    match Json.parse(drv_json) {
+        Result.Ok(root) => {
+            if Json.kind(root) != "object" {
+                return out
+            }
+            // Determinate Nix 2.35+ wraps derivations under {"derivations": {...}} or directly at top level
+            let drvs = if Json.has(root, "derivations") && Json.kind(Json.get(root, "derivations")) == "object" {
+                Json.get(root, "derivations")
+            } else {
+                root
+            }
+            for k in Json.keys(drvs) {
+                let d = Json.get(drvs, k)
+                let outputs = Json.get(d, "outputs")
+                if Json.kind(outputs) == "object" {
+                    for ok in Json.keys(outputs) {
+                        let o = Json.get(outputs, ok)
+                        let p = Json.as_str(Json.get(o, "path"))
+                        if Str.starts_with(p, "/nix/store/") && !Map.has(seen, p) {
+                            seen = Map.set(seen, p, true)
+                            out = push(out, p)
+                        }
+                    }
+                }
+            }
+        },
+        Result.Err(_) => {},
+    }
+    return out
+}
+
+// Query local closure size via `nix path-info --closure-size --json` when paths are already realized.
+fn query_local_closure_sizes!(project_dir: str, paths: [str]) -> Map<str, i64> {
+    var out: Map<str, i64> = Map.new()
+    var local_paths: [str] = []
+    for p in paths {
+        if Fs.exists!(p) && len(local_paths) < 64 {
+            local_paths = push(local_paths, p)
+        }
+    }
+    if len(local_paths) == 0 {
+        return out
+    }
+    var args: [str] = ["path-info", "--json"]
+    for lp in local_paths {
+        args = push(args, lp)
+    }
+    let spec = Os.cmd("nix", args) |> Os.with_cwd(project_dir)
+    match Os.exec_with!(spec) {
+        Result.Ok(eo) => {
+            if eo.status == 0 {
+                match Json.parse(eo.stdout) {
+                    Result.Ok(root) => {
+                        if Json.kind(root) == "object" {
+                            for k in Json.keys(root) {
+                                let item = Json.get(root, k)
+                                let nsz = Json.as_i64(Json.get(item, "narSize"))
+                                out = Map.set(out, k, nsz)
+                            }
+                        } else if Json.kind(root) == "array" {
+                            let n = Json.len(root)
+                            for i in n {
+                                let item = Json.index(root, i)
+                                let p = Json.as_str(Json.get(item, "path"))
+                                let nsz = Json.as_i64(Json.get(item, "narSize"))
+                                if len(p) > 0 {
+                                    out = Map.set(out, p, nsz)
+                                }
+                            }
+                        }
+                    },
+                    Result.Err(_) => {},
+                }
+            }
+        },
+        Result.Err(_) => {},
+    }
+    return out
+}
+
+// Run pre-flight cache-miss & closure radar on a flake target (default: ".#devShells.<sys>.default" or ".#").
+pub fn check_flake_cache!(project_dir: str, target_in: str, offline: bool) -> Result<CacheReport, str> {
+    let t0 = Time.now_ms!()
+    let target = if len(Str.trim(target_in)) > 0 { Str.trim(target_in) } else { ".#" }
+
+    // 1. Evaluate derivation graph WITHOUT building anything (`nix derivation show`)!
+    let spec = Os.cmd("nix", ["derivation", "show", "--recursive", target]) |> Os.with_cwd(project_dir)
+    let drv_out = match Os.exec_with!(spec) {
+        Result.Ok(o) => o,
+        Result.Err(e) => return Result.Err("failed to invoke nix: " + e),
+    }
+    if drv_out.status != 0 {
+        return Result.Err(drv_out.stderr)
+    }
+
+    let paths = parse_drv_output_paths(drv_out.stdout)
+    let n_total = len(paths)
+
+    // 2. Check local store + query cache.nixos.org concurrently in batches of 8 via `spawn`!
+    let local_sizes = query_local_closure_sizes!(project_dir, paths)
+    var items: [DrvCacheItem] = []
+    let cap = Math.min_i64(n_total, 80)
+    var idx = 0
+    while idx < cap {
+        var tasks: [Task<DrvCacheItem>] = []
+        var b = 0
+        while b < 8 && idx + b < cap {
+            let p = paths[idx + b]
+            let off = offline
+            tasks = push(tasks, spawn probe_narinfo!(p, off))
+            b += 1
+        }
+        for t in tasks {
+            var it = task_join!(t)
+            if it.status == "local" {
+                it.nar_bytes = Map.get_or(local_sizes, it.store_path, 0)
+            }
+            items = push(items, it)
+        }
+        idx += 8
+    }
+
+    var local_c = 0
+    var cached_c = 0
+    var miss_c = 0
+    var dl_bytes = 0
+    var total_nar = 0
+    var misses: [DrvCacheItem] = []
+
+    for it in items {
+        total_nar += it.nar_bytes
+        if it.status == "local" {
+            local_c += 1
+        } else if it.status == "cached" {
+            cached_c += 1
+            dl_bytes += it.download_bytes
+        } else {
+            miss_c += 1
+            misses = push(misses, it)
+        }
+    }
+
+    // Top 5 largest paths in closure
+    var largest: [DrvCacheItem] = []
+    var used: Map<i64, bool> = Map.new()
+    let want_top = Math.min_i64(5, len(items))
+    for _k in want_top {
+        var bi = -1
+        var bsz = -1
+        for i in len(items) {
+            if !Map.has(used, i) && items[i].nar_bytes > bsz && items[i].nar_bytes > 0 {
+                bsz = items[i].nar_bytes
+                bi = i
+            }
+        }
+        if bi >= 0 {
+            used = Map.set(used, bi, true)
+            largest = push(largest, items[bi])
+        }
+    }
+
+    // Compare closure size vs previous check stored in .wanix/wanix.db
+    var prev_bytes = 0
+    match Store.open_store!(project_dir) {
+        Result.Ok(db) => {
+            let ps = Store.get_meta!(db, "last_closure_bytes", "0")
+            if Str.is_i64(ps) { prev_bytes = Str.parse_i64(ps) }
+            if total_nar > 0 {
+                Store.set_meta!(db, "last_closure_bytes", Conv.i64_to_str(total_nar))
+            }
+        },
+        Result.Err(_) => {},
+    }
+
+    return Result.Ok(CacheReport {
+        target: target,
+        total_paths: n_total,
+        local_count: local_c,
+        cached_count: cached_c,
+        miss_count: miss_c,
+        download_bytes: dl_bytes,
+        closure_bytes: total_nar,
+        prev_closure_bytes: prev_bytes,
+        delta_bytes: if prev_bytes > 0 { total_nar - prev_bytes } else { 0 },
+        elapsed_ms: Time.now_ms!() - t0,
+        misses: misses,
+        largest: largest,
+    })
+}

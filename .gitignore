@@ -1,0 +1,6 @@
+.maza/
+.wanix/
+bin/
+*.db
+*.db-wal
+*.db-shm

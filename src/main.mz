@@ -1,0 +1,422 @@
+import std.Conv
+import std.Fs
+import std.Io
+import std.Math
+import std.Os
+import std.Str
+import src.cache as Cache
+import src.core.doctor as Doc
+import src.nix_ops as NixOps
+import src.mcp as Mcp
+import src.store as Store
+import src.tui as Tui
+
+fn print_help!() {
+    Io.println!("wanix — ergonomic Nix sidecar (lazygit-style TUI + <2ms lookup + cache radar + doctor + sh2 bridge)")
+    Io.println!("")
+    Io.println!("Usage:")
+    Io.println!("  wanix [dir]                                  Open interactive TUI (default: current directory)")
+    Io.println!("  wanix init [--dir D] [--force]               Scan repo & generate clean multi-system flake.nix")
+    Io.println!("  wanix scan [--dir D] [--json]                Detect toolchains & C #includes -> nixpkgs")
+    Io.println!("  wanix find <query> [--top N] [--json]        <2ms offline binary/header/lib -> nixpkgs search")
+    Io.println!("  wanix teach <query> <attr>                   Teach local SIMD brain a custom alias")
+    Io.println!("  wanix add <pkg...> [--dir D]                 Add packages to flake.nix (auto-snapshots)")
+    Io.println!("  wanix remove <pkg...> [--dir D]              Remove packages from flake.nix (auto-snapshots)")
+    Io.println!("  wanix check [target] [--offline] [--json]    Pre-flight cache.nixos.org miss & closure radar")
+    Io.println!("  wanix doctor [--fix] [-- <cmd...>]           Diagnose Nix errors (or run & auto-fix command)")
+    Io.println!("  wanix vet [--apply] [--dir D] [--json]       Preview/vet `nix flake update` lock diffs safely")
+    Io.println!("  wanix rollback [id] [--dir D]                Restore previous flake.nix + flake.lock snapshot")
+    Io.println!("  wanix sh2-sync [--dir D]                     Sync Nix devShell into sh2.toml [profiles.nix]")
+    Io.println!("  wanix index [--dir D]                        Index local /nix/store binaries into SQLite")
+    Io.println!("  wanix stats [--dir D]                        Show catalog, snapshots, brain steps")
+    Io.println!("  wanix mcp [--dir D]                          Run stdio MCP server for coding agents")
+}
+
+fn has_flag(args: [str], flag: str) -> bool {
+    for a in args {
+        if a == flag { return true }
+    }
+    return false
+}
+
+fn flag_val(args: [str], flag: str, fallback: str) -> str {
+    let n = len(args)
+    var i = 0
+    while i + 1 < n {
+        if args[i] == flag {
+            return args[i + 1]
+        }
+        i += 1
+    }
+    return fallback
+}
+
+fn fmt_mb(bytes: i64) -> str {
+    let mb10 = (bytes * 10) / 1048576
+    let whole = mb10 / 10
+    let frac = Math.abs(mb10 % 10)
+    return Conv.i64_to_str(whole) + "." + Conv.i64_to_str(frac) + " MB"
+}
+
+fn is_known_cmd(c: str) -> bool {
+    return c == "init" || c == "scan" || c == "find" || c == "teach" || c == "add" || c == "remove" || c == "rm" || c == "check" || c == "doctor" || c == "vet" || c == "rollback" || c == "sh2-sync" || c == "index" || c == "stats" || c == "mcp" || c == "help" || c == "-h" || c == "--help"
+}
+
+fn main!() {
+    let args = Os.args!()
+    let cwd = Os.cwd!()
+
+    // Bare `wanix` or `wanix <directory>` opens the lazygit-style interactive TUI!
+    if len(args) == 1 {
+        match Tui.run_tui!(cwd) {
+            Result.Ok(_) => {},
+            Result.Err(e) => {
+                Io.eprintln!("wanix tui: " + e)
+                Os.exit!(1)
+            },
+        }
+        return
+    }
+
+    let cmd = args[1]
+    if !is_known_cmd(cmd) && Fs.is_dir!(cmd) {
+        let target_dir = match Fs.realpath!(cmd) {
+            Result.Ok(p) => p,
+            Result.Err(_) => cmd,
+        }
+        match Tui.run_tui!(target_dir) {
+            Result.Ok(_) => {},
+            Result.Err(e) => {
+                Io.eprintln!("wanix tui: " + e)
+                Os.exit!(1)
+            },
+        }
+        return
+    }
+
+    if cmd == "help" || cmd == "-h" || cmd == "--help" {
+        print_help!()
+        return
+    }
+
+    let dir = flag_val(args, "--dir", cwd)
+    let want_json = has_flag(args, "--json")
+
+    if cmd == "scan" {
+        let s = NixOps.scan_repo!(dir)
+        if want_json {
+            Io.println!(Mcp.encode_scan_json(s))
+        } else {
+            let stks = if len(s.detected_stacks) > 0 { Str.join(s.detected_stacks, ", ") } else { "generic" }
+            let pk = Str.join(s.recommended_pkgs, " ")
+            Io.println!("Repo scan (${dir}):")
+            Io.println!("  stacks:      ${stks}")
+            Io.println!("  recommended: ${pk}")
+            for r in s.reasons {
+                Io.println!("    · ${r}")
+            }
+        }
+        return
+    }
+
+    if cmd == "init" {
+        let force = has_flag(args, "--force")
+        match NixOps.init_flake!(dir, force) {
+            Result.Ok(pair) => {
+                if want_json {
+                    Io.println!(Mcp.encode_scan_json(pair.0))
+                } else {
+                    let pk = Str.join(pair.0.recommended_pkgs, ", ")
+                    Io.println!("Created standard multi-system ${pair.1}")
+                    Io.println!("  packages: ${pk}")
+                    Io.println!("  next:     `nix develop` or `wanix check` or `wanix` (TUI)")
+                }
+            },
+            Result.Err(e) => {
+                Io.eprintln!("error: " + e)
+                Os.exit!(1)
+            },
+        }
+        return
+    }
+
+    if cmd == "find" {
+        if len(args) < 3 {
+            Io.eprintln!("usage: wanix find <binary|header|lib|name> [--top N] [--json]")
+            Os.exit!(1)
+        }
+        let q = args[2]
+        let top_s = flag_val(args, "--top", "8")
+        let top_k = if Str.is_i64(top_s) { Str.parse_i64(top_s) } else { 8 }
+        match Store.find_packages!(dir, q, top_k) {
+            Result.Ok(pair) => {
+                if want_json {
+                    Io.println!(Mcp.encode_hits_json(pair.0, pair.1))
+                } else {
+                    Io.println!("wanix find \"${q}\" (${pair.1}us offline SIMD):")
+                    for h in pair.0 {
+                        let extra = if len(h.bins) > 0 { "bins: " + h.bins } else { h.summary }
+                        Io.println!("  ${h.attr}  [${h.match_reason}]  — ${extra}")
+                    }
+                }
+            },
+            Result.Err(e) => {
+                Io.eprintln!("error: " + e)
+                Os.exit!(1)
+            },
+        }
+        return
+    }
+
+    if cmd == "teach" {
+        if len(args) < 4 {
+            Io.eprintln!("usage: wanix teach <query> <nixpkgs_attr>")
+            Os.exit!(1)
+        }
+        match Store.teach_package!(dir, args[2], args[3]) {
+            Result.Ok(steps) => Io.println!("Taught brain: \"${args[2]}\" -> ${args[3]} (steps=${steps})"),
+            Result.Err(e) => {
+                Io.eprintln!("error: " + e)
+                Os.exit!(1)
+            },
+        }
+        return
+    }
+
+    if cmd == "add" || cmd == "remove" || cmd == "rm" {
+        var pkgs: [str] = []
+        var i = 2
+        while i < len(args) {
+            if args[i] == "--dir" {
+                i += 2
+                continue
+            }
+            if !Str.starts_with(args[i], "--") {
+                pkgs = push(pkgs, args[i])
+            }
+            i += 1
+        }
+        if len(pkgs) == 0 {
+            Io.eprintln!("usage: wanix ${cmd} <pkg1> [pkg2 ...]")
+            Os.exit!(1)
+        }
+        if cmd == "add" {
+            match NixOps.add_packages!(dir, pkgs) {
+                Result.Ok(added) => {
+                    let s = Str.join(added, ", ")
+                    Io.println!("Added to flake.nix (snapshot saved): ${s}")
+                },
+                Result.Err(e) => {
+                    Io.eprintln!("error: " + e)
+                    Os.exit!(1)
+                },
+            }
+        } else {
+            match NixOps.remove_packages!(dir, pkgs) {
+                Result.Ok(removed) => {
+                    let s = Str.join(removed, ", ")
+                    Io.println!("Removed from flake.nix (snapshot saved): ${s}")
+                },
+                Result.Err(e) => {
+                    Io.eprintln!("error: " + e)
+                    Os.exit!(1)
+                },
+            }
+        }
+        return
+    }
+
+    if cmd == "check" {
+        let offline = has_flag(args, "--offline")
+        let target = if len(args) >= 3 && !Str.starts_with(args[2], "--") { args[2] } else { ".#" }
+        match Cache.check_flake_cache!(dir, target, offline) {
+            Result.Ok(rep) => {
+                if want_json {
+                    Io.println!(Mcp.encode_cache_json(rep))
+                } else {
+                    Io.println!("Pre-flight closure check for ${rep.target} (${rep.total_paths} paths, ${rep.elapsed_ms}ms):")
+                    Io.println!("  ✓ ${rep.local_count} already in /nix/store (0s)")
+                    Io.println!("  ↓ ${rep.cached_count} cached on cache.nixos.org (${fmt_mb(rep.download_bytes)} download)")
+                    Io.println!("  ⚠ ${rep.miss_count} CACHE MISS(ES) — will compile locally from source")
+                    Io.println!("  Δ closure: ${fmt_mb(rep.closure_bytes)} (delta vs prev: ${fmt_mb(rep.delta_bytes)})")
+                    if len(rep.misses) > 0 {
+                        Io.println!("  Cache misses:")
+                        var mi = 0
+                        while mi < len(rep.misses) && mi < 10 {
+                            Io.println!("    ! ${rep.misses[mi].name}")
+                            mi += 1
+                        }
+                    }
+                    if len(rep.largest) > 0 {
+                        Io.println!("  Largest items:")
+                        for lg in rep.largest {
+                            Io.println!("    · ${fmt_mb(lg.nar_bytes)}  ${lg.name}")
+                        }
+                    }
+                }
+            },
+            Result.Err(e) => {
+                let d = Doc.diagnose_error(e)
+                Io.eprintln!("check failed: " + d.title)
+                Io.eprintln!("  " + d.explanation)
+                Io.eprintln!("  fix: " + d.fix_cmd)
+                Os.exit!(1)
+            },
+        }
+        return
+    }
+
+    if cmd == "doctor" {
+        let auto_fix = has_flag(args, "--fix")
+        var dash_idx = -1
+        for i in len(args) {
+            if args[i] == "--" {
+                dash_idx = i
+                break
+            }
+        }
+        if dash_idx >= 0 && dash_idx + 1 < len(args) {
+            let run_cmd = args[dash_idx + 1]
+            var run_args: [str] = []
+            var j = dash_idx + 2
+            while j < len(args) {
+                run_args = push(run_args, args[j])
+                j += 1
+            }
+            match NixOps.run_doctor!(dir, run_cmd, run_args, auto_fix) {
+                Result.Ok(res) => {
+                    if res.exit_code == 0 {
+                        if res.auto_fixed {
+                            Io.println!("✓ Auto-fixed (${res.fix_note}) and retry succeeded!")
+                        } else {
+                            Io.println!("✓ Command succeeded with no Nix errors.")
+                        }
+                    } else {
+                        if want_json {
+                            Io.println!(Mcp.encode_diag_json(res.diagnosis))
+                        } else {
+                            Io.println!("Diagnosis [${res.diagnosis.kind}]: ${res.diagnosis.title}")
+                            Io.println!("  why: ${res.diagnosis.explanation}")
+                            Io.println!("  fix: ${res.diagnosis.fix_cmd}")
+                            if res.auto_fixed {
+                                Io.println!("  tried auto-fix: ${res.fix_note} (still failed; inspect stderr)")
+                            }
+                        }
+                        Os.exit!(res.exit_code)
+                    }
+                },
+                Result.Err(e) => {
+                    Io.eprintln!("error: " + e)
+                    Os.exit!(1)
+                },
+            }
+        } else {
+            // Read Nix stderr from stdin (e.g. `nix build 2>&1 | wanix doctor`)
+            var lines: [str] = []
+            while true {
+                match Io.read_line!() {
+                    Option.Some(ln) => { lines = push(lines, ln) },
+                    Option.None => break,
+                }
+            }
+            let d = Doc.diagnose_error(Str.join(lines, "\n"))
+            if want_json {
+                Io.println!(Mcp.encode_diag_json(d))
+            } else {
+                Io.println!("Diagnosis [${d.kind}]: ${d.title}")
+                Io.println!("  why: ${d.explanation}")
+                Io.println!("  fix: ${d.fix_cmd}")
+            }
+        }
+        return
+    }
+
+    if cmd == "vet" {
+        let apply = has_flag(args, "--apply")
+        match NixOps.vet_flake_update!(dir, apply) {
+            Result.Ok(v) => {
+                if want_json {
+                    Io.println!(Mcp.encode_vet_json(v))
+                } else {
+                    Io.println!(v.message)
+                    for d in v.diffs {
+                        Io.println!("  [${d.status}] ${d.name}: ${d.old_rev} -> ${d.new_rev}")
+                    }
+                }
+            },
+            Result.Err(e) => {
+                Io.eprintln!("error: " + e)
+                Os.exit!(1)
+            },
+        }
+        return
+    }
+
+    if cmd == "rollback" {
+        let sid = if len(args) >= 3 && Str.is_i64(args[2]) { Str.parse_i64(args[2]) } else { 0 }
+        match NixOps.rollback_snapshot!(dir, sid) {
+            Result.Ok(sn) => Io.println!("Rolled back flake.nix + flake.lock to snapshot #${sn.id} (${sn.label})"),
+            Result.Err(e) => {
+                Io.eprintln!("error: " + e)
+                Os.exit!(1)
+            },
+        }
+        return
+    }
+
+    if cmd == "sh2-sync" {
+        match NixOps.sync_sh2_profile!(dir) {
+            Result.Ok(sr) => {
+                let ev = if len(sr.extra_vars) > 0 { Str.join(sr.extra_vars, ", ") } else { "none" }
+                Io.println!("Synced Nix devShell -> ${sr.sh2_path} [profiles.nix] (${sr.nix_path_count} PATH entries, extra: ${ev})")
+            },
+            Result.Err(e) => {
+                Io.eprintln!("error: " + e)
+                Os.exit!(1)
+            },
+        }
+        return
+    }
+
+    if cmd == "index" {
+        match Store.open_store!(dir) {
+            Result.Ok(db) => {
+                let n = Store.index_local_nix_store!(db, 500)
+                Store.set_meta!(db, "store_indexed", "1")
+                Io.println!("Indexed ${n} local /nix/store packages into .wanix/wanix.db")
+            },
+            Result.Err(e) => {
+                Io.eprintln!("error: " + e)
+                Os.exit!(1)
+            },
+        }
+        return
+    }
+
+    if cmd == "stats" {
+        match Store.get_stats!(dir) {
+            Result.Ok(st) => {
+                Io.println!("wanix stats (${dir}):")
+                Io.println!("  curated catalog: ${st.catalog_entries} pkgs")
+                Io.println!("  /nix/store idx:  ${st.store_entries} pkgs")
+                Io.println!("  snapshots:       ${st.snapshots}")
+                Io.println!("  brain steps:     ${st.brain_steps}")
+                Io.println!("  last closure:    ${fmt_mb(st.last_closure_bytes)}")
+            },
+            Result.Err(e) => {
+                Io.eprintln!("error: " + e)
+                Os.exit!(1)
+            },
+        }
+        return
+    }
+
+    if cmd == "mcp" {
+        Mcp.serve_stdio!(dir)
+        return
+    }
+
+    Io.eprintln!("unknown command: " + cmd)
+    print_help!()
+    Os.exit!(1)
+}

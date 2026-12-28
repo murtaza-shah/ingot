@@ -1,0 +1,430 @@
+import std.Json
+import std.Map
+import std.Str
+
+// 100% Pure Standard Multi-System flake.nix Generator, Surgical Editor, Repo Scanner & flake.lock Differ.
+// Zero lock-in: generates completely standard Nix flakes that work with plain `nix develop`!
+pub const START_MARKER: str = "# wanix:packages:start"
+pub const END_MARKER: str = "# wanix:packages:end"
+
+pub struct ScanResult {
+    detected_stacks: [str],
+    recommended_pkgs: [str],
+    reasons: [str],
+}
+
+pub struct LockInputDiff {
+    name: str,
+    old_rev: str,
+    new_rev: str,
+    old_date: i64,
+    new_date: i64,
+    status: str, // "updated", "added", "removed", "unchanged"
+}
+
+fn push_unique(arr: [str], val: str) -> [str] {
+    for x in arr {
+        if x == val {
+            return arr
+        }
+    }
+    return push(arr, val)
+}
+
+// Pure repo scanner: given top-level filenames and optional detected C #include headers,
+// recommends clean nixpkgs packages.
+pub fn scan_repo_files(files: [str], c_headers: [str]) -> ScanResult {
+    var stacks: [str] = []
+    var pkgs: [str] = []
+    var reasons: [str] = []
+
+    var has_file: Map<str, bool> = Map.new()
+    var has_odin = false
+    var has_c = false
+    for f in files {
+        has_file = Map.set(has_file, f, true)
+        if Str.ends_with(f, ".odin") { has_odin = true }
+        if Str.ends_with(f, ".c") || Str.ends_with(f, ".h") { has_c = true }
+    }
+
+    if Map.has(has_file, "maza.toml") {
+        stacks = push_unique(stacks, "Maza")
+        pkgs = push_unique(pkgs, "clang")
+        pkgs = push_unique(pkgs, "lld")
+        pkgs = push_unique(pkgs, "sqlite.dev")
+        pkgs = push_unique(pkgs, "pkg-config")
+        reasons = push(reasons, "maza.toml -> clang, lld, sqlite.dev, pkg-config")
+    }
+    if Map.has(has_file, "Cargo.toml") {
+        stacks = push_unique(stacks, "Rust")
+        pkgs = push_unique(pkgs, "rustc")
+        pkgs = push_unique(pkgs, "cargo")
+        pkgs = push_unique(pkgs, "rust-analyzer")
+        pkgs = push_unique(pkgs, "pkg-config")
+        reasons = push(reasons, "Cargo.toml -> rustc, cargo, rust-analyzer, pkg-config")
+    }
+    if Map.has(has_file, "package.json") {
+        stacks = push_unique(stacks, "Node.js")
+        pkgs = push_unique(pkgs, "nodejs_22")
+        reasons = push(reasons, "package.json -> nodejs_22")
+        if Map.has(has_file, "pnpm-lock.yaml") {
+            pkgs = push_unique(pkgs, "pnpm")
+            reasons = push(reasons, "pnpm-lock.yaml -> pnpm")
+        }
+        if Map.has(has_file, "bun.lockb") || Map.has(has_file, "bun.lock") {
+            pkgs = push_unique(pkgs, "bun")
+            reasons = push(reasons, "bun.lock -> bun")
+        }
+    }
+    if Map.has(has_file, "go.mod") {
+        stacks = push_unique(stacks, "Go")
+        pkgs = push_unique(pkgs, "go")
+        pkgs = push_unique(pkgs, "gopls")
+        reasons = push(reasons, "go.mod -> go, gopls")
+    }
+    if Map.has(has_file, "pyproject.toml") || Map.has(has_file, "requirements.txt") {
+        stacks = push_unique(stacks, "Python")
+        pkgs = push_unique(pkgs, "python312")
+        pkgs = push_unique(pkgs, "uv")
+        pkgs = push_unique(pkgs, "ruff")
+        reasons = push(reasons, "Python project -> python312, uv, ruff")
+    }
+    if has_odin {
+        stacks = push_unique(stacks, "Odin")
+        pkgs = push_unique(pkgs, "odin")
+        pkgs = push_unique(pkgs, "clang")
+        pkgs = push_unique(pkgs, "lld")
+        reasons = push(reasons, "*.odin -> odin, clang, lld")
+    }
+    if Map.has(has_file, "build.zig") {
+        stacks = push_unique(stacks, "Zig")
+        pkgs = push_unique(pkgs, "zig")
+        reasons = push(reasons, "build.zig -> zig")
+    }
+    if Map.has(has_file, "CMakeLists.txt") {
+        stacks = push_unique(stacks, "CMake")
+        pkgs = push_unique(pkgs, "cmake")
+        pkgs = push_unique(pkgs, "ninja")
+        pkgs = push_unique(pkgs, "clang")
+        pkgs = push_unique(pkgs, "pkg-config")
+        reasons = push(reasons, "CMakeLists.txt -> cmake, ninja, clang, pkg-config")
+    } else if has_c {
+        stacks = push_unique(stacks, "C/C++")
+        pkgs = push_unique(pkgs, "clang")
+        pkgs = push_unique(pkgs, "pkg-config")
+        reasons = push(reasons, "C sources -> clang, pkg-config")
+    }
+
+    // Header-driven C library detection!
+    for hdr in c_headers {
+        if Str.contains(hdr, "sqlite3.h") {
+            pkgs = push_unique(pkgs, "sqlite.dev")
+            pkgs = push_unique(pkgs, "pkg-config")
+            reasons = push(reasons, "#include <sqlite3.h> -> sqlite.dev")
+        }
+        if Str.contains(hdr, "raylib.h") {
+            pkgs = push_unique(pkgs, "raylib")
+            pkgs = push_unique(pkgs, "pkg-config")
+            reasons = push(reasons, "#include <raylib.h> -> raylib")
+        }
+        if Str.contains(hdr, "openssl/") {
+            pkgs = push_unique(pkgs, "openssl.dev")
+            pkgs = push_unique(pkgs, "pkg-config")
+            reasons = push(reasons, "#include <openssl/...> -> openssl.dev")
+        }
+        if Str.contains(hdr, "curl/curl.h") {
+            pkgs = push_unique(pkgs, "curl.dev")
+            pkgs = push_unique(pkgs, "pkg-config")
+            reasons = push(reasons, "#include <curl/curl.h> -> curl.dev")
+        }
+        if Str.contains(hdr, "zlib.h") {
+            pkgs = push_unique(pkgs, "zlib.dev")
+            reasons = push(reasons, "#include <zlib.h> -> zlib.dev")
+        }
+    }
+
+    if len(pkgs) == 0 {
+        pkgs = ["git", "ripgrep", "jq"]
+        reasons = push(reasons, "default minimal dev utilities")
+    }
+
+    return ScanResult {
+        detected_stacks: stacks,
+        recommended_pkgs: pkgs,
+        reasons: reasons,
+    }
+}
+
+// Generate a clean, zero-lock-in, multi-system flake.nix (Linux + macOS x86_64/aarch64).
+pub fn generate_flake_nix(project_name: str, pkgs: [str]) -> str {
+    var pkg_lines: [str] = []
+    for p in pkgs {
+        let t = Str.trim(p)
+        if len(t) > 0 {
+            pkg_lines = push(pkg_lines, "            " + t)
+        }
+    }
+    let body = if len(pkg_lines) > 0 {
+        Str.join(pkg_lines, "\n") + "\n"
+    } else {
+        ""
+    }
+    return "{\n" +
+        "  description = \"${project_name} dev environment (managed cleanly by wanix; standard Nix flake)\";\n\n" +
+        "  inputs = {\n" +
+        "    nixpkgs.url = \"github:NixOS/nixpkgs/nixos-unstable\";\n" +
+        "  };\n\n" +
+        "  outputs = { self, nixpkgs }:\n" +
+        "    let\n" +
+        "      systems = [ \"x86_64-linux\" \"aarch64-linux\" \"aarch64-darwin\" \"x86_64-darwin\" ];\n" +
+        "      forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f (import nixpkgs { inherit system; }));\n" +
+        "    in {\n" +
+        "      devShells = forAllSystems (pkgs: {\n" +
+        "        default = pkgs.mkShell {\n" +
+        "          packages = with pkgs; [\n" +
+        "            ${START_MARKER}\n" +
+        body +
+        "            ${END_MARKER}\n" +
+        "          ];\n" +
+        "        };\n" +
+        "      });\n" +
+        "    };\n" +
+        "}\n"
+}
+
+// Parse package attrs from either a wanix-marked flake.nix OR any hand-written flake.nix!
+pub fn parse_flake_packages(nix_src: str) -> [str] {
+    var out: [str] = []
+    let s_idx = Str.find(nix_src, START_MARKER)
+    let e_idx = Str.find(nix_src, END_MARKER)
+    if s_idx >= 0 && e_idx > s_idx {
+        let mid = Str.substr(nix_src, s_idx + len(START_MARKER), e_idx - (s_idx + len(START_MARKER)))
+        for raw_line in Str.lines(mid) {
+            let line = Str.trim(raw_line)
+            if len(line) == 0 || Str.starts_with(line, "#") {
+                continue
+            }
+            for tok in Str.split(line, " ") {
+                let t = Str.trim(tok)
+                if len(t) > 0 && !Str.starts_with(t, "#") {
+                    out = push_unique(out, t)
+                }
+            }
+        }
+        return out
+    }
+
+    // Fallback: parse `packages = ... [ ... ];` or `buildInputs = ... [ ... ];` from any hand-written flake.nix
+    var in_list = false
+    for raw_line in Str.lines(nix_src) {
+        let line = Str.trim(raw_line)
+        if !in_list {
+            if (Str.contains(line, "packages") || Str.contains(line, "buildInputs")) && Str.contains(line, "[") {
+                in_list = true
+                let lb = Str.find(line, "[")
+                let rest = Str.substr(line, lb + 1, len(line) - lb - 1)
+                let rb = Str.find(rest, "]")
+                let seg = if rb >= 0 {
+                    in_list = false
+                    Str.substr(rest, 0, rb)
+                } else {
+                    rest
+                }
+                for tok in Str.split(seg, " ") {
+                    let t = Str.trim(Str.replace(tok, "pkgs.", ""))
+                    if len(t) > 0 && !Str.starts_with(t, "#") && t != ";" {
+                        out = push_unique(out, t)
+                    }
+                }
+            }
+        } else {
+            if Str.starts_with(line, "#") {
+                continue
+            }
+            let rb = Str.find(line, "]")
+            let seg = if rb >= 0 {
+                in_list = false
+                Str.substr(line, 0, rb)
+            } else {
+                line
+            }
+            for tok in Str.split(seg, " ") {
+                let t = Str.trim(Str.replace(tok, "pkgs.", ""))
+                if len(t) > 0 && !Str.starts_with(t, "#") && t != ";" {
+                    out = push_unique(out, t)
+                }
+            }
+        }
+    }
+    return out
+}
+
+// Surgically replace packages inside a wanix-marked flake.nix (preserving all user shellHooks & custom outputs!).
+pub fn set_flake_packages(nix_src: str, pkgs: [str]) -> Result<str, str> {
+    let s_idx = Str.find(nix_src, START_MARKER)
+    let e_idx = Str.find(nix_src, END_MARKER)
+    if s_idx < 0 || e_idx <= s_idx {
+        return Result.Err("flake.nix does not contain wanix package markers (# wanix:packages:start / end); run `wanix init` or add markers inside packages = with pkgs; [ ... ]")
+    }
+    let prefix = Str.substr(nix_src, 0, s_idx + len(START_MARKER))
+    let suffix = Str.substr(nix_src, e_idx, len(nix_src) - e_idx)
+    var lines: [str] = []
+    for p in pkgs {
+        let t = Str.trim(p)
+        if len(t) > 0 {
+            lines = push(lines, "            " + t)
+        }
+    }
+    let mid = if len(lines) > 0 {
+        "\n" + Str.join(lines, "\n") + "\n            "
+    } else {
+        "\n            "
+    }
+    return Result.Ok(prefix + mid + suffix)
+}
+
+pub fn add_flake_packages(nix_src: str, to_add: [str]) -> Result<(str, [str]), str> {
+    var cur = parse_flake_packages(nix_src)
+    var added: [str] = []
+    for p in to_add {
+        let t = Str.trim(p)
+        if len(t) == 0 { continue }
+        var exists = false
+        for c in cur {
+            if c == t { exists = true }
+        }
+        if !exists {
+            cur = push(cur, t)
+            added = push(added, t)
+        }
+    }
+    let next_src = set_flake_packages(nix_src, cur)?
+    return Result.Ok((next_src, added))
+}
+
+pub fn remove_flake_packages(nix_src: str, to_remove: [str]) -> Result<(str, [str]), str> {
+    let cur = parse_flake_packages(nix_src)
+    var next: [str] = []
+    var removed: [str] = []
+    for c in cur {
+        var rm = false
+        for r in to_remove {
+            if c == Str.trim(r) { rm = true }
+        }
+        if rm {
+            removed = push(removed, c)
+        } else {
+            next = push(next, c)
+        }
+    }
+    let next_src = set_flake_packages(nix_src, next)?
+    return Result.Ok((next_src, removed))
+}
+
+// Parse flake.lock nodes -> Map<input_name, (short_rev, lastModified)>
+pub fn parse_flake_lock_inputs(lock_json: str) -> Map<str, (str, i64)> {
+    var out: Map<str, (str, i64)> = Map.new()
+    match Json.parse(lock_json) {
+        Result.Ok(root) => {
+            let nodes = Json.get(root, "nodes")
+            if Json.kind(nodes) != "object" {
+                return out
+            }
+            for k in Json.keys(nodes) {
+                if k == "root" { continue }
+                let nd = Json.get(nodes, k)
+                let locked = Json.get(nd, "locked")
+                if Json.kind(locked) == "object" {
+                    let rev = Json.as_str(Json.get(locked, "rev"))
+                    let short_rev = if len(rev) > 10 { Str.substr(rev, 0, 10) } else { rev }
+                    let dt = Json.as_i64(Json.get(locked, "lastModified"))
+                    out = Map.set(out, k, (short_rev, dt))
+                }
+            }
+        },
+        Result.Err(_) => {},
+    }
+    return out
+}
+
+// Diff two flake.lock files so users can vet exactly which inputs & commits changed before accepting an update!
+pub fn diff_flake_locks(old_json: str, new_json: str) -> [LockInputDiff] {
+    let old_m = parse_flake_lock_inputs(old_json)
+    let new_m = parse_flake_lock_inputs(new_json)
+    var out: [LockInputDiff] = []
+    var seen: Map<str, bool> = Map.new()
+
+    for k in Map.keys(new_m) {
+        seen = Map.set(seen, k, true)
+        let nv = Map.get_or(new_m, k, ("", 0))
+        if Map.has(old_m, k) {
+            let ov = Map.get_or(old_m, k, ("", 0))
+            let st = if ov.0 == nv.0 { "unchanged" } else { "updated" }
+            out = push(out, LockInputDiff {
+                name: k,
+                old_rev: ov.0,
+                new_rev: nv.0,
+                old_date: ov.1,
+                new_date: nv.1,
+                status: st,
+            })
+        } else {
+            out = push(out, LockInputDiff {
+                name: k,
+                old_rev: "",
+                new_rev: nv.0,
+                old_date: 0,
+                new_date: nv.1,
+                status: "added",
+            })
+        }
+    }
+    for k in Map.keys(old_m) {
+        if !Map.has(seen, k) {
+            let ov = Map.get_or(old_m, k, ("", 0))
+            out = push(out, LockInputDiff {
+                name: k,
+                old_rev: ov.0,
+                new_rev: "",
+                old_date: ov.1,
+                new_date: 0,
+                status: "removed",
+            })
+        }
+    }
+    return out
+}
+
+// Pure sh2.toml [profiles.nix] merger (inserts or replaces the wanix-managed block cleanly).
+pub fn merge_sh2_nix_profile(existing_toml: str, path_val: str, extra_env_lines: [str]) -> str {
+    let start_tag = "# wanix:sh2-profile:start"
+    let end_tag = "# wanix:sh2-profile:end"
+    var block_lines: [str] = [
+        start_tag,
+        "[profiles.nix]",
+        "description = \"Hermetic Nix devShell toolchain synced by wanix\"",
+        "env_PATH = \"" + Str.replace(path_val, "\"", "\\\"") + "\"",
+    ]
+    for el in extra_env_lines {
+        block_lines = push(block_lines, el)
+    }
+    block_lines = push(block_lines, end_tag)
+    let block = Str.join(block_lines, "\n") + "\n"
+
+    let s_idx = Str.find(existing_toml, start_tag)
+    let e_idx = Str.find(existing_toml, end_tag)
+    if s_idx >= 0 && e_idx > s_idx {
+        let pre = Str.substr(existing_toml, 0, s_idx)
+        let after_end = e_idx + len(end_tag)
+        let suf = if after_end < len(existing_toml) {
+            Str.trim(Str.substr(existing_toml, after_end, len(existing_toml) - after_end))
+        } else {
+            ""
+        }
+        return if len(suf) > 0 { pre + block + "\n" + suf + "\n" } else { pre + block }
+    }
+    if len(Str.trim(existing_toml)) == 0 {
+        return block
+    }
+    return Str.trim(existing_toml) + "\n\n" + block
+}

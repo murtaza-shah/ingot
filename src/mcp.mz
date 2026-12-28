@@ -1,0 +1,339 @@
+import std.Conv
+import std.Io
+import std.Json
+import std.Math
+import std.Str
+import src.cache as Cache
+import src.core.catalog as Cat
+import src.core.doctor as Doc
+import src.core.flake as Flake
+import src.nix_ops as NixOps
+import src.store as Store
+
+// Shared JSON encoders + JSON-RPC 2.0 Stdio MCP Server for Coding Agents.
+fn json_str_arr(items: [str]) -> str {
+    var out: [str] = []
+    for s in items {
+        out = push(out, Json.encode_str(s))
+    }
+    return Json.array(out)
+}
+
+fn round3(x: f64) -> f64 {
+    return Math.floor(x * 1000.0 + 0.5) / 1000.0
+}
+
+pub fn encode_hits_json(hits: [Cat.PkgHit], elapsed_us: i64) -> str {
+    var items: [str] = []
+    for h in hits {
+        items = push(items, Json.object([
+            Json.entry("attr", Json.encode_str(h.attr)),
+            Json.entry("bins", Json.encode_str(h.bins)),
+            Json.entry("libs", Json.encode_str(h.libs)),
+            Json.entry("category", Json.encode_str(h.category)),
+            Json.entry("summary", Json.encode_str(h.summary)),
+            Json.entry("source", Json.encode_str(h.source)),
+            Json.entry("match_reason", Json.encode_str(h.match_reason)),
+            Json.entry("score", Json.encode_f64(round3(h.score))),
+        ]))
+    }
+    return Json.object([
+        Json.entry("elapsed_us", Json.encode_i64(elapsed_us)),
+        Json.entry("hits", Json.array(items)),
+    ])
+}
+
+pub fn encode_scan_json(s: Flake.ScanResult) -> str {
+    return Json.object([
+        Json.entry("detected_stacks", json_str_arr(s.detected_stacks)),
+        Json.entry("recommended_pkgs", json_str_arr(s.recommended_pkgs)),
+        Json.entry("reasons", json_str_arr(s.reasons)),
+    ])
+}
+
+pub fn encode_diag_json(d: Doc.Diagnosis) -> str {
+    return Json.object([
+        Json.entry("kind", Json.encode_str(d.kind)),
+        Json.entry("title", Json.encode_str(d.title)),
+        Json.entry("explanation", Json.encode_str(d.explanation)),
+        Json.entry("fix_cmd", Json.encode_str(d.fix_cmd)),
+        Json.entry("suggested_pkgs", json_str_arr(d.suggested_pkgs)),
+        Json.entry("old_hash", Json.encode_str(d.old_hash)),
+        Json.entry("new_hash", Json.encode_str(d.new_hash)),
+        Json.entry("untracked_path", Json.encode_str(d.untracked_path)),
+        Json.entry("auto_fixable", Json.encode_bool(d.auto_fixable)),
+    ])
+}
+
+pub fn encode_cache_json(r: Cache.CacheReport) -> str {
+    var ms: [str] = []
+    for m in r.misses {
+        ms = push(ms, Json.object([
+            Json.entry("name", Json.encode_str(m.name)),
+            Json.entry("store_path", Json.encode_str(m.store_path)),
+        ]))
+    }
+    var lg: [str] = []
+    for l in r.largest {
+        lg = push(lg, Json.object([
+            Json.entry("name", Json.encode_str(l.name)),
+            Json.entry("nar_bytes", Json.encode_i64(l.nar_bytes)),
+        ]))
+    }
+    return Json.object([
+        Json.entry("target", Json.encode_str(r.target)),
+        Json.entry("total_paths", Json.encode_i64(r.total_paths)),
+        Json.entry("local_count", Json.encode_i64(r.local_count)),
+        Json.entry("cached_count", Json.encode_i64(r.cached_count)),
+        Json.entry("miss_count", Json.encode_i64(r.miss_count)),
+        Json.entry("download_bytes", Json.encode_i64(r.download_bytes)),
+        Json.entry("closure_bytes", Json.encode_i64(r.closure_bytes)),
+        Json.entry("delta_bytes", Json.encode_i64(r.delta_bytes)),
+        Json.entry("elapsed_ms", Json.encode_i64(r.elapsed_ms)),
+        Json.entry("misses", Json.array(ms)),
+        Json.entry("largest", Json.array(lg)),
+    ])
+}
+
+pub fn encode_vet_json(v: NixOps.VetResult) -> str {
+    var ds: [str] = []
+    for d in v.diffs {
+        ds = push(ds, Json.object([
+            Json.entry("name", Json.encode_str(d.name)),
+            Json.entry("old_rev", Json.encode_str(d.old_rev)),
+            Json.entry("new_rev", Json.encode_str(d.new_rev)),
+            Json.entry("status", Json.encode_str(d.status)),
+        ]))
+    }
+    return Json.object([
+        Json.entry("changed_count", Json.encode_i64(v.changed_count)),
+        Json.entry("kept", Json.encode_bool(v.kept)),
+        Json.entry("message", Json.encode_str(v.message)),
+        Json.entry("diffs", Json.array(ds)),
+    ])
+}
+
+fn rpc_ok(id_raw: str, result_json: str) -> str {
+    return Json.object([
+        Json.entry("jsonrpc", Json.encode_str("2.0")),
+        Json.entry("id", id_raw),
+        Json.entry("result", result_json),
+    ])
+}
+
+fn rpc_err(id_raw: str, code: i64, msg: str) -> str {
+    return Json.object([
+        Json.entry("jsonrpc", Json.encode_str("2.0")),
+        Json.entry("id", id_raw),
+        Json.entry("error", Json.object([
+            Json.entry("code", Json.encode_i64(code)),
+            Json.entry("message", Json.encode_str(msg)),
+        ])),
+    ])
+}
+
+fn tool_res(payload: str, is_err: bool) -> str {
+    return Json.object([
+        Json.entry("content", Json.array([Json.object([
+            Json.entry("type", Json.encode_str("text")),
+            Json.entry("text", Json.encode_str(payload)),
+        ])])),
+        Json.entry("isError", Json.encode_bool(is_err)),
+    ])
+}
+
+fn tools_list_json() -> str {
+    let t_find = Json.object([
+        Json.entry("name", Json.encode_str("wanix_find")),
+        Json.entry("description", Json.encode_str("Offline <2ms SIMD lookup from binary name (wasm-ld, rg), C header (sqlite3.h), or library (-lraylib) to exact nixpkgs attribute.")),
+        Json.entry("inputSchema", Json.object([
+            Json.entry("type", Json.encode_str("object")),
+            Json.entry("properties", Json.object([
+                Json.entry("query", Json.object([Json.entry("type", Json.encode_str("string"))])),
+                Json.entry("top_k", Json.object([Json.entry("type", Json.encode_str("integer"))])),
+                Json.entry("project_dir", Json.object([Json.entry("type", Json.encode_str("string"))])),
+            ])),
+            Json.entry("required", Json.array([Json.encode_str("query")])),
+        ])),
+    ])
+    let t_scan = Json.object([
+        Json.entry("name", Json.encode_str("wanix_scan")),
+        Json.entry("description", Json.encode_str("Scan a repository's manifests and C #includes to recommend exact nixpkgs packages.")),
+        Json.entry("inputSchema", Json.object([
+            Json.entry("type", Json.encode_str("object")),
+            Json.entry("properties", Json.object([
+                Json.entry("project_dir", Json.object([Json.entry("type", Json.encode_str("string"))])),
+            ])),
+        ])),
+    ])
+    let t_add = Json.object([
+        Json.entry("name", Json.encode_str("wanix_add")),
+        Json.entry("description", Json.encode_str("Safely add nixpkgs packages to flake.nix (auto-snapshots previous flake.nix & flake.lock into .wanix/wanix.db).")),
+        Json.entry("inputSchema", Json.object([
+            Json.entry("type", Json.encode_str("object")),
+            Json.entry("properties", Json.object([
+                Json.entry("packages", Json.object([Json.entry("type", Json.encode_str("array")), Json.entry("items", Json.object([Json.entry("type", Json.encode_str("string"))]))])),
+                Json.entry("project_dir", Json.object([Json.entry("type", Json.encode_str("string"))])),
+            ])),
+            Json.entry("required", Json.array([Json.encode_str("packages")])),
+        ])),
+    ])
+    let t_check = Json.object([
+        Json.entry("name", Json.encode_str("wanix_check_cache")),
+        Json.entry("description", Json.encode_str("Pre-flight Nix closure & cache.nixos.org narinfo radar: shows local paths, download MB, and cache misses that would compile from source.")),
+        Json.entry("inputSchema", Json.object([
+            Json.entry("type", Json.encode_str("object")),
+            Json.entry("properties", Json.object([
+                Json.entry("target", Json.object([Json.entry("type", Json.encode_str("string"))])),
+                Json.entry("offline", Json.object([Json.entry("type", Json.encode_str("boolean"))])),
+                Json.entry("project_dir", Json.object([Json.entry("type", Json.encode_str("string"))])),
+            ])),
+        ])),
+    ])
+    let t_diag = Json.object([
+        Json.entry("name", Json.encode_str("wanix_diagnose")),
+        Json.entry("description", Json.encode_str("Translate raw Nix build/eval/linker stderr into a 1-line root cause and exact fix (SRI hash mismatch, untracked flake file, missing .dev header/lib/bin, unfree).")),
+        Json.entry("inputSchema", Json.object([
+            Json.entry("type", Json.encode_str("object")),
+            Json.entry("properties", Json.object([
+                Json.entry("stderr", Json.object([Json.entry("type", Json.encode_str("string"))])),
+            ])),
+            Json.entry("required", Json.array([Json.encode_str("stderr")])),
+        ])),
+    ])
+    let t_sh2 = Json.object([
+        Json.entry("name", Json.encode_str("wanix_sh2_sync")),
+        Json.entry("description", Json.encode_str("Realize `nix print-dev-env --json` and sync hermetic /nix/store PATH & compiler env vars into sh2.toml [profiles.nix].")),
+        Json.entry("inputSchema", Json.object([
+            Json.entry("type", Json.encode_str("object")),
+            Json.entry("properties", Json.object([
+                Json.entry("project_dir", Json.object([Json.entry("type", Json.encode_str("string"))])),
+            ])),
+        ])),
+    ])
+    let t_rb = Json.object([
+        Json.entry("name", Json.encode_str("wanix_rollback")),
+        Json.entry("description", Json.encode_str("Roll back flake.nix and flake.lock to the latest (or specified) snapshot saved in .wanix/wanix.db.")),
+        Json.entry("inputSchema", Json.object([
+            Json.entry("type", Json.encode_str("object")),
+            Json.entry("properties", Json.object([
+                Json.entry("snapshot_id", Json.object([Json.entry("type", Json.encode_str("integer"))])),
+                Json.entry("project_dir", Json.object([Json.entry("type", Json.encode_str("string"))])),
+            ])),
+        ])),
+    ])
+    return Json.object([Json.entry("tools", Json.array([t_find, t_scan, t_add, t_check, t_diag, t_sh2, t_rb]))])
+}
+
+pub fn handle_rpc_line!(default_dir: str, line: str) -> str {
+    let msg = match Json.parse(line) {
+        Result.Ok(v) => v,
+        Result.Err(e) => return rpc_err("null", -32700, "parse error: " + e),
+    }
+    let method = Json.as_str(Json.get(msg, "method"))
+    let has_id = Json.has(msg, "id") && !Json.is_null(Json.get(msg, "id"))
+    if !has_id {
+        return ""
+    }
+    let id_raw = Json.stringify(Json.get(msg, "id"))
+    if method == "initialize" {
+        return rpc_ok(id_raw, Json.object([
+            Json.entry("protocolVersion", Json.encode_str("2025-11-25")),
+            Json.entry("capabilities", Json.object([Json.entry("tools", Json.object([]))])),
+            Json.entry("serverInfo", Json.object([
+                Json.entry("name", Json.encode_str("wanix")),
+                Json.entry("version", Json.encode_str("0.1.0")),
+            ])),
+        ]))
+    }
+    if method == "tools/list" {
+        return rpc_ok(id_raw, tools_list_json())
+    }
+    if method == "tools/call" {
+        let params = Json.get(msg, "params")
+        let name = Json.as_str(Json.get(params, "name"))
+        let args = Json.get(params, "arguments")
+        let adir = Str.trim(Json.as_str(Json.get(args, "project_dir")))
+        let dir = if len(adir) > 0 { adir } else { default_dir }
+
+        if name == "wanix_find" {
+            let q = Json.as_str(Json.get(args, "query"))
+            let k = if Json.has(args, "top_k") { Json.as_i64(Json.get(args, "top_k")) } else { 8 }
+            match Store.find_packages!(dir, q, k) {
+                Result.Ok(pair) => return rpc_ok(id_raw, tool_res(encode_hits_json(pair.0, pair.1), false)),
+                Result.Err(e) => return rpc_ok(id_raw, tool_res(e, true)),
+            }
+        }
+        if name == "wanix_scan" {
+            let s = NixOps.scan_repo!(dir)
+            return rpc_ok(id_raw, tool_res(encode_scan_json(s), false))
+        }
+        if name == "wanix_add" {
+            let parr = Json.get(args, "packages")
+            var pkgs: [str] = []
+            if Json.kind(parr) == "array" {
+                let n = Json.len(parr)
+                for i in n {
+                    let s = Str.trim(Json.as_str(Json.index(parr, i)))
+                    if len(s) > 0 { pkgs = push(pkgs, s) }
+                }
+            }
+            match NixOps.add_packages!(dir, pkgs) {
+                Result.Ok(added) => return rpc_ok(id_raw, tool_res(Json.object([Json.entry("added", json_str_arr(added))]), false)),
+                Result.Err(e) => return rpc_ok(id_raw, tool_res(e, true)),
+            }
+        }
+        if name == "wanix_check_cache" {
+            let tgt = Json.as_str(Json.get(args, "target"))
+            let off = if Json.has(args, "offline") { Json.as_bool(Json.get(args, "offline")) } else { false }
+            match Cache.check_flake_cache!(dir, tgt, off) {
+                Result.Ok(rep) => return rpc_ok(id_raw, tool_res(encode_cache_json(rep), false)),
+                Result.Err(e) => return rpc_ok(id_raw, tool_res(e, true)),
+            }
+        }
+        if name == "wanix_diagnose" {
+            let err_txt = Json.as_str(Json.get(args, "stderr"))
+            let d = Doc.diagnose_error(err_txt)
+            return rpc_ok(id_raw, tool_res(encode_diag_json(d), false))
+        }
+        if name == "wanix_sh2_sync" {
+            match NixOps.sync_sh2_profile!(dir) {
+                Result.Ok(sr) => return rpc_ok(id_raw, tool_res(Json.object([
+                    Json.entry("sh2_path", Json.encode_str(sr.sh2_path)),
+                    Json.entry("nix_path_count", Json.encode_i64(sr.nix_path_count)),
+                    Json.entry("extra_vars", json_str_arr(sr.extra_vars)),
+                ]), false)),
+                Result.Err(e) => return rpc_ok(id_raw, tool_res(e, true)),
+            }
+        }
+        if name == "wanix_rollback" {
+            let sid = if Json.has(args, "snapshot_id") { Json.as_i64(Json.get(args, "snapshot_id")) } else { 0 }
+            match NixOps.rollback_snapshot!(dir, sid) {
+                Result.Ok(sn) => return rpc_ok(id_raw, tool_res(Json.object([
+                    Json.entry("rolled_back_id", Json.encode_i64(sn.id)),
+                    Json.entry("label", Json.encode_str(sn.label)),
+                ]), false)),
+                Result.Err(e) => return rpc_ok(id_raw, tool_res(e, true)),
+            }
+        }
+        return rpc_err(id_raw, -32601, "unknown tool: " + name)
+    }
+    return rpc_err(id_raw, -32601, "method not found: " + method)
+}
+
+pub fn serve_stdio!(default_dir: str) {
+    while true {
+        let line = match Io.read_line!() {
+            Option.Some(s) => s,
+            Option.None => break,
+        }
+        let trimmed = Str.trim(line)
+        if len(trimmed) == 0 {
+            continue
+        }
+        let reply = handle_rpc_line!(default_dir, trimmed)
+        if len(reply) > 0 {
+            Io.println!(reply)
+        }
+    }
+}

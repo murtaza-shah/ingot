@@ -1,0 +1,159 @@
+import std.Fs
+import std.Str
+import std.Test
+import src.core.doctor as Doc
+import src.core.flake as Flake
+import src.mcp as Mcp
+import src.nix_ops as NixOps
+import src.store as Store
+
+fn test_nix_error_doctor!() {
+    // 1. SRI Hash Mismatch + Auto-Patch
+    let sri_err = "error: hash mismatch in fixed-output derivation\n  specified: sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n  got:       sha256-ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ=\n"
+    let d1 = Doc.diagnose_error(sri_err)
+    Test.assert_eq!(d1.kind, "sri_hash_mismatch", "detects SRI hash mismatch")
+    Test.assert_true!(d1.auto_fixable, "SRI hash mismatch is auto-fixable")
+    Test.assert_eq!(d1.old_hash, "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", "extracts old SRI hash")
+    Test.assert_eq!(d1.new_hash, "sha256-ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ=", "extracts new SRI hash")
+    match Doc.patch_sri_hash("hash = \"sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\";", d1.old_hash, d1.new_hash) {
+        Result.Ok(p) => Test.assert_true!(Str.contains(p, d1.new_hash), "patches SRI hash cleanly"),
+        Result.Err(e) => Test.assert_true!(false, "patch_sri_hash failed: " + e),
+    }
+
+    // 2. Untracked git file in flake
+    let d2 = Doc.diagnose_error("error: path '/nix/store/abcd1234567890abcd1234567890abcd-source/src/helper.nix' does not exist")
+    Test.assert_eq!(d2.kind, "untracked_file", "detects untracked flake file")
+    Test.assert_eq!(d2.untracked_path, "src/helper.nix", "extracts relative untracked path")
+    Test.assert_eq!(d2.fix_cmd, "git add src/helper.nix", "suggests git add")
+
+    // 3. Missing C header -> .dev attr
+    let d3 = Doc.diagnose_error("src/db.c:4:10: fatal error: sqlite3.h: No such file or directory")
+    Test.assert_eq!(d3.kind, "missing_header", "detects missing C header")
+    Test.assert_true!(Str.contains(d3.fix_cmd, "sqlite.dev"), "suggests sqlite.dev")
+
+    // 4. Missing CLI binary -> nixpkgs attr
+    let d4 = Doc.diagnose_error("sh: line 1: wasm-ld: command not found")
+    Test.assert_eq!(d4.kind, "missing_bin", "detects missing binary")
+    Test.assert_true!(Str.contains(d4.fix_cmd, "lld"), "maps wasm-ld -> lld")
+
+    // 5. Missing linker lib -> nixpkgs attr
+    let d5 = Doc.diagnose_error("ld: cannot find -lraylib: No such file or directory")
+    Test.assert_eq!(d5.kind, "missing_lib", "detects missing linker lib")
+    Test.assert_true!(Str.contains(d5.fix_cmd, "raylib"), "maps -lraylib -> raylib")
+
+    // 6. Unfree & dynamic ELF
+    let d6 = Doc.diagnose_error("error: Package 'vscode-1.95' in nixpkgs has an unfree license")
+    Test.assert_eq!(d6.kind, "unfree", "detects unfree package")
+    let d7 = Doc.diagnose_error("Could not start dynamically linked executable: /lib64/ld-linux-x86-64.so.2")
+    Test.assert_eq!(d7.kind, "dynamic_elf", "detects FHS dynamic ELF")
+}
+
+fn test_flake_generation_editing_lock_diff_and_sh2!() {
+    let scan = Flake.scan_repo_files(["Cargo.toml", "package.json", "db.c"], ["#include <sqlite3.h>"])
+    Test.assert_true!(len(scan.detected_stacks) >= 2, "detects Rust + Node.js")
+    var has_sqlite = false
+    for p in scan.recommended_pkgs {
+        if p == "sqlite.dev" { has_sqlite = true }
+    }
+    Test.assert_true!(has_sqlite, "detects sqlite.dev from C #include")
+
+    let nix_src = Flake.generate_flake_nix("myapp", ["git", "ripgrep"])
+    Test.assert_true!(Str.contains(nix_src, "x86_64-linux"), "multi-system Linux")
+    Test.assert_true!(Str.contains(nix_src, "aarch64-darwin"), "multi-system Apple Silicon")
+
+    let added = match Flake.add_flake_packages(nix_src, ["lld", "sqlite.dev"]) {
+        Result.Ok(r) => r,
+        Result.Err(e) => {
+            Test.assert_true!(false, "add_flake_packages failed: " + e)
+            return
+        },
+    }
+    Test.assert_eq!(len(added.1), 2, "added 2 new packages")
+    let parsed = Flake.parse_flake_packages(added.0)
+    Test.assert_eq!(len(parsed), 4, "4 total packages in flake.nix")
+
+    let removed = match Flake.remove_flake_packages(added.0, ["ripgrep"]) {
+        Result.Ok(r) => r,
+        Result.Err(e) => {
+            Test.assert_true!(false, "remove_flake_packages failed: " + e)
+            return
+        },
+    }
+    Test.assert_eq!(len(Flake.parse_flake_packages(removed.0)), 3, "3 packages after remove")
+
+    // Lock diffing for update vetting
+    let old_l = "{\"nodes\":{\"root\":{},\"nixpkgs\":{\"locked\":{\"rev\":\"1111111111aaaa\",\"lastModified\":1700000000}}}}"
+    let new_l = "{\"nodes\":{\"root\":{},\"nixpkgs\":{\"locked\":{\"rev\":\"2222222222bbbb\",\"lastModified\":1710000000}}}}"
+    let diffs = Flake.diff_flake_locks(old_l, new_l)
+    Test.assert_eq!(len(diffs), 1, "1 lock input diff")
+    Test.assert_eq!(diffs[0].status, "updated", "nixpkgs marked updated")
+
+    // sh2.toml [profiles.nix] merge idempotency
+    let m1 = Flake.merge_sh2_nix_profile("[tasks]\ntest = \"echo hi\"\n", "/nix/store/abc/bin:/usr/bin", ["env_PKG_CONFIG_PATH = \"/nix/store/def/lib/pkgconfig\""])
+    Test.assert_true!(Str.contains(m1, "[profiles.nix]"), "writes [profiles.nix]")
+    Test.assert_true!(Str.contains(m1, "[tasks]"), "preserves existing sh2.toml tasks")
+    let m2 = Flake.merge_sh2_nix_profile(m1, "/nix/store/xyz/bin", [])
+    Test.assert_true!(Str.contains(m2, "/nix/store/xyz/bin"), "updates existing wanix block in place")
+    Test.assert_true!(!Str.contains(m2, "/nix/store/abc/bin"), "replaces old path cleanly")
+}
+
+fn test_simd_lookup_snapshots_rollback_and_mcp!() {
+    let dir = "/tmp/wanix_test_repo"
+    let _ = Fs.remove_all!(dir)
+    let _ = Fs.mkdir_all!(dir)
+    let _ = Fs.write_file!(dir + "/Cargo.toml", "[package]\nname = \"demo\"\n")
+
+    // 1. Offline <2ms SIMD lookup by binary & header
+    let f1 = match Store.find_packages!(dir, "wasm-ld", 5) {
+        Result.Ok(p) => p,
+        Result.Err(e) => {
+            Test.assert_true!(false, "find wasm-ld failed: " + e)
+            return
+        },
+    }
+    Test.assert_eq!(f1.0[0].attr, "lld", "wasm-ld resolves to lld #1")
+
+    let f2 = match Store.find_packages!(dir, "sqlite3.h", 5) {
+        Result.Ok(p) => p,
+        Result.Err(e) => {
+            Test.assert_true!(false, "find sqlite3.h failed: " + e)
+            return
+        },
+    }
+    Test.assert_eq!(f2.0[0].attr, "sqlite.dev", "sqlite3.h resolves to sqlite.dev #1")
+
+    // 2. Init, Add, and Rollback snapshot round-trip
+    let _ = match NixOps.init_flake!(dir, true) {
+        Result.Ok(r) => r,
+        Result.Err(e) => {
+            Test.assert_true!(false, "init_flake failed: " + e)
+            return
+        },
+    }
+    let before_pkgs = Flake.parse_flake_packages(NixOps.read_flake_nix!(dir))
+    let _ = match NixOps.add_packages!(dir, ["ripgrep", "jq"]) {
+        Result.Ok(a) => a,
+        Result.Err(e) => {
+            Test.assert_true!(false, "add_packages failed: " + e)
+            return
+        },
+    }
+    let after_pkgs = Flake.parse_flake_packages(NixOps.read_flake_nix!(dir))
+    Test.assert_eq!(len(after_pkgs), len(before_pkgs) + 2, "add_packages grew flake.nix by 2")
+
+    let _ = match NixOps.rollback_snapshot!(dir, 0) {
+        Result.Ok(sn) => sn,
+        Result.Err(e) => {
+            Test.assert_true!(false, "rollback failed: " + e)
+            return
+        },
+    }
+    let rolled_pkgs = Flake.parse_flake_packages(NixOps.read_flake_nix!(dir))
+    Test.assert_eq!(len(rolled_pkgs), len(before_pkgs), "rollback restored exact previous package count")
+
+    // 3. MCP JSON-RPC round-trip
+    let r1 = Mcp.handle_rpc_line!(dir, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"wanix_find\",\"arguments\":{\"query\":\"rg\"}}}")
+    Test.assert_true!(Str.contains(r1, "ripgrep"), "MCP wanix_find resolves rg -> ripgrep")
+
+    let _ = Fs.remove_all!(dir)
+}

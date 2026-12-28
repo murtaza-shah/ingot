@@ -1,0 +1,412 @@
+import std.Buf
+import std.Conv
+import std.Db
+import std.Fs
+import std.Map
+import std.Math
+import std.Ml
+import std.Ml.Ncm
+import std.Str
+import std.Time
+import src.core.catalog as Cat
+
+extern fn maza_db_prepare!(db: Db.Db, query: str) -> Db.Stmt
+extern fn maza_db_bind_i64!(stmt: Db.Stmt, idx: i64, val: i64) -> void
+extern fn maza_db_bind_f64!(stmt: Db.Stmt, idx: i64, val: f64) -> void
+extern fn maza_db_bind_str!(stmt: Db.Stmt, idx: i64, val: str) -> void
+extern fn maza_db_step!(stmt: Db.Stmt) -> i64
+extern fn maza_db_exec_stmt!(stmt: Db.Stmt) -> i64
+extern fn maza_db_col_i64(stmt: Db.Stmt, col: i64) -> i64
+extern fn maza_db_col_f64(stmt: Db.Stmt, col: i64) -> f64
+extern fn maza_db_col_str(stmt: Db.Stmt, col: i64) -> str
+
+// SQLite-backed persistence for wanix (.wanix/wanix.db).
+// Stores flake snapshots (for instant rollback), closure history, custom package entries,
+// and the learned 256-dim F32x4 SIMD NCM search brain.
+pub struct Snapshot {
+    id: i64,
+    label: str,
+    flake_nix: str,
+    flake_lock: str,
+    closure_bytes: i64,
+    created_ms: i64,
+}
+
+pub struct StoreStats {
+    catalog_entries: i64,
+    store_entries: i64,
+    snapshots: i64,
+    brain_steps: i64,
+    last_closure_bytes: i64,
+}
+
+const B64_ALPHA: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+fn b64_val(b: i64) -> i64 {
+    if b >= 65 && b <= 90 { return b - 65 }
+    if b >= 97 && b <= 122 { return b - 71 }
+    if b >= 48 && b <= 57 { return b + 4 }
+    if b == 43 { return 62 }
+    if b == 47 { return 63 }
+    return -1
+}
+
+@unchecked
+fn u8_to_b64(buf: U8Buf) -> str {
+    let n = len(buf)
+    if n <= 0 { return "" }
+    var parts: [str] = []
+    var i = 0
+    while i < n {
+        let b0 = buf[i]
+        let has1 = i + 1 < n
+        let has2 = i + 2 < n
+        let b1 = if has1 { buf[i + 1] } else { 0 }
+        let b2 = if has2 { buf[i + 2] } else { 0 }
+        let c0 = Math.ushr(b0, 2)
+        let c1 = Math.bit_or(Math.shl(Math.bit_and(b0, 3), 4), Math.ushr(b1, 4))
+        let c2 = Math.bit_or(Math.shl(Math.bit_and(b1, 15), 2), Math.ushr(b2, 6))
+        let c3 = Math.bit_and(b2, 63)
+        parts = push(parts, Str.substr(B64_ALPHA, c0, 1) + Str.substr(B64_ALPHA, c1, 1) + (if has1 { Str.substr(B64_ALPHA, c2, 1) } else { "=" }) + (if has2 { Str.substr(B64_ALPHA, c3, 1) } else { "=" }))
+        i += 3
+    }
+    return Str.join(parts, "")
+}
+
+@unchecked
+fn b64_to_u8(s: str) -> U8Buf {
+    let n = len(s)
+    if n < 4 { return Buf.u8_new(0) }
+    var pad = 0
+    if Str.byte_at(s, n - 1) == 61 { pad += 1 }
+    if n >= 2 && Str.byte_at(s, n - 2) == 61 { pad += 1 }
+    let out_len = (n / 4) * 3 - pad
+    if out_len <= 0 { return Buf.u8_new(0) }
+    let out = Buf.u8_new(out_len)
+    var i = 0
+    var o = 0
+    while i + 3 < n && o < out_len {
+        let v0 = b64_val(Str.byte_at(s, i))
+        let v1 = b64_val(Str.byte_at(s, i + 1))
+        let v2 = b64_val(Str.byte_at(s, i + 2))
+        let v3 = b64_val(Str.byte_at(s, i + 3))
+        if v0 < 0 || v1 < 0 { break }
+        out[o] = Math.bit_or(Math.shl(v0, 2), Math.ushr(v1, 4))
+        o += 1
+        if v2 >= 0 && o < out_len {
+            out[o] = Math.bit_and(Math.bit_or(Math.shl(v1, 4), Math.ushr(v2, 2)), 255)
+            o += 1
+        }
+        if v3 >= 0 && o < out_len {
+            out[o] = Math.bit_and(Math.bit_or(Math.shl(v2, 6), v3), 255)
+            o += 1
+        }
+        i += 4
+    }
+    return out
+}
+
+pub fn open_store!(project_dir: str) -> Result<Db.Db, str> {
+    let wdir = project_dir + "/.wanix"
+    if !Fs.exists!(wdir) {
+        let _ = Fs.mkdir_all!(wdir)?
+    }
+    let db = Db.open!(wdir + "/wanix.db")?
+    let _ = Db.exec!(db, "PRAGMA journal_mode=WAL")
+    let _ = Db.exec!(db, "PRAGMA synchronous=NORMAL")
+    let _ = Db.exec!(db, "CREATE TABLE IF NOT EXISTS Snapshots (id INTEGER PRIMARY KEY AUTOINCREMENT, label TEXT NOT NULL, flake_nix TEXT NOT NULL, flake_lock TEXT NOT NULL, closure_bytes INTEGER NOT NULL DEFAULT 0, created_ms INTEGER NOT NULL)")?
+    let _ = Db.exec!(db, "CREATE TABLE IF NOT EXISTS StorePkgs (attr TEXT PRIMARY KEY, bins TEXT NOT NULL, libs TEXT NOT NULL, category TEXT NOT NULL, summary TEXT NOT NULL, source TEXT NOT NULL)")?
+    let _ = Db.exec!(db, "CREATE TABLE IF NOT EXISTS Brain (id TEXT PRIMARY KEY, weights_b64 TEXT NOT NULL, updated_ms INTEGER NOT NULL)")?
+    let _ = Db.exec!(db, "CREATE TABLE IF NOT EXISTS Meta (k TEXT PRIMARY KEY, v TEXT NOT NULL)")?
+    return Result.Ok(db)
+}
+
+fn new_search_brain() -> Ncm.Brain {
+    var cfg = Ncm.default_config(Cat.DIM, Cat.RANK)
+    cfg.ae_rank = 16
+    cfg.seed = 777
+    cfg.alpha = 0.65
+    cfg.lr = 0.25
+    cfg.temp = 0.18
+    return Ncm.brain_new(cfg)
+}
+
+pub fn load_brain!(db: Db.Db) -> Ncm.Brain {
+    let st = maza_db_prepare!(db, "SELECT weights_b64 FROM Brain WHERE id = 'pkg_search'")
+    if maza_db_step!(st) == 1 {
+        let raw = b64_to_u8(maza_db_col_str(st, 0))
+        match Ncm.load_u8(raw) {
+            Result.Ok(b) => return b,
+            Result.Err(_) => {},
+        }
+    }
+    return new_search_brain()
+}
+
+pub fn save_brain!(db: Db.Db, b: Ncm.Brain) {
+    let b64 = u8_to_b64(Ncm.save_u8(b))
+    let st = maza_db_prepare!(db, "INSERT INTO Brain(id, weights_b64, updated_ms) VALUES('pkg_search', ?, ?) ON CONFLICT(id) DO UPDATE SET weights_b64=excluded.weights_b64, updated_ms=excluded.updated_ms")
+    maza_db_bind_str!(st, 1, b64)
+    maza_db_bind_i64!(st, 2, Time.now_ms!())
+    let _ = maza_db_exec_stmt!(st)
+}
+
+pub fn save_snapshot!(db: Db.Db, label: str, flake_nix: str, flake_lock: str, closure_bytes: i64) {
+    let st = maza_db_prepare!(db, "INSERT INTO Snapshots(label, flake_nix, flake_lock, closure_bytes, created_ms) VALUES(?, ?, ?, ?, ?)")
+    maza_db_bind_str!(st, 1, label)
+    maza_db_bind_str!(st, 2, flake_nix)
+    maza_db_bind_str!(st, 3, flake_lock)
+    maza_db_bind_i64!(st, 4, closure_bytes)
+    maza_db_bind_i64!(st, 5, Time.now_ms!())
+    let _ = maza_db_exec_stmt!(st)
+}
+
+pub fn list_snapshots!(db: Db.Db, limit: i64) -> [Snapshot] {
+    let st = maza_db_prepare!(db, "SELECT id, label, flake_nix, flake_lock, closure_bytes, created_ms FROM Snapshots ORDER BY id DESC LIMIT ?")
+    maza_db_bind_i64!(st, 1, if limit <= 0 { 20 } else { limit })
+    var out: [Snapshot] = []
+    while maza_db_step!(st) == 1 {
+        out = push(out, Snapshot {
+            id: maza_db_col_i64(st, 0),
+            label: maza_db_col_str(st, 1),
+            flake_nix: maza_db_col_str(st, 2),
+            flake_lock: maza_db_col_str(st, 3),
+            closure_bytes: maza_db_col_i64(st, 4),
+            created_ms: maza_db_col_i64(st, 5),
+        })
+    }
+    return out
+}
+
+pub fn get_snapshot!(db: Db.Db, id: i64) -> Option<Snapshot> {
+    let st = maza_db_prepare!(db, "SELECT id, label, flake_nix, flake_lock, closure_bytes, created_ms FROM Snapshots WHERE id = ?")
+    maza_db_bind_i64!(st, 1, id)
+    if maza_db_step!(st) == 1 {
+        return Option.Some(Snapshot {
+            id: maza_db_col_i64(st, 0),
+            label: maza_db_col_str(st, 1),
+            flake_nix: maza_db_col_str(st, 2),
+            flake_lock: maza_db_col_str(st, 3),
+            closure_bytes: maza_db_col_i64(st, 4),
+            created_ms: maza_db_col_i64(st, 5),
+        })
+    }
+    return Option.None
+}
+
+pub fn set_meta!(db: Db.Db, k: str, v: str) {
+    let st = maza_db_prepare!(db, "INSERT INTO Meta(k, v) VALUES(?, ?) ON CONFLICT(k) DO UPDATE SET v=excluded.v")
+    maza_db_bind_str!(st, 1, k)
+    maza_db_bind_str!(st, 2, v)
+    let _ = maza_db_exec_stmt!(st)
+}
+
+pub fn get_meta!(db: Db.Db, k: str, fallback: str) -> str {
+    let st = maza_db_prepare!(db, "SELECT v FROM Meta WHERE k = ?")
+    maza_db_bind_str!(st, 1, k)
+    if maza_db_step!(st) == 1 {
+        return maza_db_col_str(st, 0)
+    }
+    return fallback
+}
+
+fn upsert_store_pkg!(db: Db.Db, p: Cat.PkgEntry) {
+    let st = maza_db_prepare!(db, "INSERT INTO StorePkgs(attr, bins, libs, category, summary, source) VALUES(?, ?, ?, ?, ?, ?) ON CONFLICT(attr) DO UPDATE SET bins=excluded.bins, libs=excluded.libs, summary=excluded.summary, source=excluded.source")
+    maza_db_bind_str!(st, 1, p.attr)
+    maza_db_bind_str!(st, 2, p.bins)
+    maza_db_bind_str!(st, 3, p.libs)
+    maza_db_bind_str!(st, 4, p.category)
+    maza_db_bind_str!(st, 5, p.summary)
+    maza_db_bind_str!(st, 6, p.source)
+    let _ = maza_db_exec_stmt!(st)
+}
+
+pub fn load_extra_pkgs!(db: Db.Db) -> [Cat.PkgEntry] {
+    let st = maza_db_prepare!(db, "SELECT attr, bins, libs, category, summary, source FROM StorePkgs ORDER BY attr")
+    var out: [Cat.PkgEntry] = []
+    while maza_db_step!(st) == 1 {
+        out = push(out, Cat.PkgEntry {
+            attr: maza_db_col_str(st, 0),
+            bins: maza_db_col_str(st, 1),
+            libs: maza_db_col_str(st, 2),
+            category: maza_db_col_str(st, 3),
+            summary: maza_db_col_str(st, 4),
+            source: maza_db_col_str(st, 5),
+        })
+    }
+    return out
+}
+
+// Parse package name from /nix/store/<32-char-hash>-<name>-<ver>
+fn store_entry_name(entry: str) -> str {
+    if len(entry) <= 34 || Str.byte_at(entry, 32) != 45 {
+        return ""
+    }
+    if Str.ends_with(entry, ".drv") || Str.ends_with(entry, ".lock") {
+        return ""
+    }
+    let rest = Str.substr(entry, 33, len(entry) - 33)
+    // Strip trailing -<digit>... version suffix
+    let parts = Str.split(rest, "-")
+    if len(parts) == 0 {
+        return ""
+    }
+    var kept: [str] = []
+    for part in parts {
+        if len(part) > 0 {
+            let b0 = Str.byte_at(part, 0)
+            if b0 >= 48 && b0 <= 57 && len(kept) > 0 {
+                break
+            }
+            kept = push(kept, part)
+        }
+    }
+    return Str.join(kept, "-")
+}
+
+// Index locally realized packages & bin/ executables directly from /nix/store (offline, fast!).
+pub fn index_local_nix_store!(db: Db.Db, max_entries: i64) -> i64 {
+    if !Fs.exists!("/nix/store") {
+        return 0
+    }
+    let entries = match Fs.read_dir!("/nix/store") {
+        Result.Ok(v) => v,
+        Result.Err(_) => return 0,
+    }
+    var curated_set: Map<str, bool> = Map.new()
+    for cp in Cat.curated_catalog() {
+        curated_set = Map.set(curated_set, Str.lower(cp.attr), true)
+    }
+    var seen_names: Map<str, bool> = Map.new()
+    var added = 0
+    let _ = Db.begin!(db)
+    for e in entries {
+        if added >= max_entries {
+            break
+        }
+        let pname = store_entry_name(e)
+        if len(pname) < 2 || Str.starts_with(pname, "source") || Str.ends_with(pname, "-hook") {
+            continue
+        }
+        let plo = Str.lower(pname)
+        if Map.has(curated_set, plo) || Map.has(seen_names, plo) {
+            continue
+        }
+        let bin_dir = "/nix/store/" + e + "/bin"
+        if !Fs.is_dir!(bin_dir) {
+            continue
+        }
+        let bins_res = Fs.read_dir!(bin_dir)
+        match bins_res {
+            Result.Ok(bfiles) => {
+                if len(bfiles) > 0 {
+                    var blist: [str] = []
+                    var bi = 0
+                    while bi < len(bfiles) && bi < 12 {
+                        blist = push(blist, bfiles[bi])
+                        bi += 1
+                    }
+                    seen_names = Map.set(seen_names, plo, true)
+                    upsert_store_pkg!(db, Cat.PkgEntry {
+                        attr: pname,
+                        bins: Str.join(blist, " "),
+                        libs: "",
+                        category: "store",
+                        summary: "Installed in local /nix/store (" + e + ")",
+                        source: "store",
+                    })
+                    added += 1
+                }
+            },
+            Result.Err(_) => {},
+        }
+    }
+    let _ = Db.commit!(db)
+    return added
+}
+
+// Build unified catalog (curated + locally indexed /nix/store packages) + packed 256-dim F32Buf bank.
+pub fn load_catalog_and_bank!(db: Db.Db) -> ([Cat.PkgEntry], F32Buf) {
+    var entries = Cat.curated_catalog()
+    var seen: Map<str, bool> = Map.new()
+    for p in entries {
+        seen = Map.set(seen, Str.lower(p.attr), true)
+    }
+    for sp in load_extra_pkgs!(db) {
+        let lo = Str.lower(sp.attr)
+        if !Map.has(seen, lo) {
+            seen = Map.set(seen, lo, true)
+            entries = push(entries, sp)
+        }
+    }
+    let n = len(entries)
+    let bank = Buf.f32_new(Math.max_i64(n, 1) * Cat.DIM)
+    for i in n {
+        Cat.encode_pkg(bank, i * Cat.DIM, entries[i])
+    }
+    return (entries, bank)
+}
+
+// Search packages in <2ms offline using F32x4 SIMD NCM + exact bin/header matching!
+pub fn find_packages!(project_dir: str, query: str, top_k: i64) -> Result<([Cat.PkgHit], i64), str> {
+    let t0 = Time.monotonic_ns!()
+    let db = open_store!(project_dir)?
+    let brain = load_brain!(db)
+    let pair = load_catalog_and_bank!(db)
+    let hits = Cat.search_catalog(brain, pair.0, pair.1, query, top_k)
+    let elapsed_us = (Time.monotonic_ns!() - t0) / 1000
+    return Result.Ok((hits, elapsed_us))
+}
+
+// Teach the local NCM brain an alias/preference online (<1ms)!
+pub fn teach_package!(project_dir: str, query: str, chosen_attr: str) -> Result<i64, str> {
+    let db = open_store!(project_dir)?
+    let brain = load_brain!(db)
+    let pair = load_catalog_and_bank!(db)
+    let entries = pair.0
+    let bank = pair.1
+    let n = len(entries)
+    var target = -1
+    let want = Str.lower(Str.trim(chosen_attr))
+    for i in n {
+        if Str.lower(entries[i].attr) == want {
+            target = i
+            break
+        }
+    }
+    if target < 0 {
+        return Result.Err("package not found in catalog: " + chosen_attr)
+    }
+    let qvec = Buf.f32_new(Cat.DIM)
+    Cat.encode_query(qvec, 0, query)
+    let cand_n = Math.min_i64(n, 1024)
+    if target < cand_n {
+        for _s in 4 {
+            Ncm.train_infonce_with(brain, qvec, 0, bank, cand_n, target, 0.28, 0.16, 0.0003)
+        }
+    }
+    save_brain!(db, brain)
+    return Result.Ok(Ncm.steps(brain))
+}
+
+fn count_sql!(db: Db.Db, q: str) -> i64 {
+    let st = maza_db_prepare!(db, q)
+    if maza_db_step!(st) == 1 {
+        return maza_db_col_i64(st, 0)
+    }
+    return 0
+}
+
+pub fn get_stats!(project_dir: str) -> Result<StoreStats, str> {
+    let db = open_store!(project_dir)?
+    let brain = load_brain!(db)
+    let last_c_s = get_meta!(db, "last_closure_bytes", "0")
+    let last_c = if Str.is_i64(last_c_s) { Str.parse_i64(last_c_s) } else { 0 }
+    return Result.Ok(StoreStats {
+        catalog_entries: len(Cat.curated_catalog()),
+        store_entries: count_sql!(db, "SELECT COUNT(*) FROM StorePkgs"),
+        snapshots: count_sql!(db, "SELECT COUNT(*) FROM Snapshots"),
+        brain_steps: Ncm.steps(brain),
+        last_closure_bytes: last_c,
+    })
+}
