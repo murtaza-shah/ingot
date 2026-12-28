@@ -589,7 +589,7 @@ pub fn handle_rpc_line!(default_dir: str, line: str) -> str {
             let sub_s = if Json.has(args, "subdir") { Json.as_str(Json.get(args, "subdir")) } else { "" }
             let want_oci = if Json.has(args, "oci") { Json.as_bool(Json.get(args, "oci")) } else { false }
             let want_submods = if Json.has(args, "submodules") { Json.as_bool(Json.get(args, "submodules")) } else { false }
-            let retries = if Json.has(args, "max_retries") { Json.as_i64(Json.get(args, "max_retries")) } else { 4 }
+            let retries = if Json.has(args, "max_retries") { Json.as_i64(Json.get(args, "max_retries")) } else { 8 }
             let dry = if Json.has(args, "dry_run") { Json.as_bool(Json.get(args, "dry_run")) } else { false }
             match ComposeOps.compose_repo_full!(dir, url, ref_s, nm_s, sub_s, want_oci, want_submods, retries, dry) {
                 Result.Ok(res) => return rpc_ok(id_raw, tool_res(encode_compose_json(res), res.status == "error")),

@@ -259,7 +259,7 @@ fn main!() {
         let sub_s = flag_val(args, "--subdir", "")
         let want_oci = has_flag(args, "--oci")
         let want_submods = has_flag(args, "--submodules")
-        let ret_s = flag_val(args, "--max-retries", "4")
+        let ret_s = flag_val(args, "--max-retries", "8")
         let retries = if Str.is_i64(ret_s) { Str.parse_i64(ret_s) } else { 4 }
         let dry_run = has_flag(args, "--dry-run")
         match ComposeOps.compose_repo_full!(dir, url, ref_s, nm_s, sub_s, want_oci, want_submods, retries, dry_run) {

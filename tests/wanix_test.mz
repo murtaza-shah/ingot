@@ -48,6 +48,20 @@ fn test_nix_error_doctor!() {
     Test.assert_eq!(d6.kind, "unfree", "detects unfree package")
     let d7 = Doc.diagnose_error("Could not start dynamically linked executable: /lib64/ld-linux-x86-64.so.2")
     Test.assert_eq!(d7.kind, "dynamic_elf", "detects FHS dynamic ELF")
+
+    // 7. Autoconf configure errors (e.g. PostgreSQL)
+    let d8 = Doc.diagnose_error("checking for icu-uc icu-i18n... no\nconfigure: error: ICU library not found")
+    Test.assert_eq!(d8.kind, "missing_lib", "detects autoconf missing ICU library")
+    Test.assert_true!(d8.auto_fixable, "ICU library is auto-fixable")
+    Test.assert_true!(Str.contains(d8.fix_cmd, "icu"), "maps ICU -> icu")
+
+    let d9 = Doc.diagnose_error("checking for bison... no\nconfigure: error: bison not found")
+    Test.assert_eq!(d9.kind, "missing_bin", "detects autoconf missing bison")
+    Test.assert_true!(Str.contains(d9.fix_cmd, "bison"), "maps bison -> bison")
+
+    let d10 = Doc.diagnose_error("checking for perl... no\nconfigure: error: Perl not found")
+    Test.assert_eq!(d10.kind, "missing_bin", "detects autoconf missing Perl")
+    Test.assert_true!(Str.contains(d10.fix_cmd, "perl"), "maps Perl -> perl")
 }
 
 fn test_flake_generation_editing_lock_diff_and_sh2!() {

@@ -831,8 +831,9 @@ pub fn detect_recipe_in(
     // 10. Makefile / C CLI (generic fallback after language-specific manifests)
     if Map.has(has_file, "Makefile") || Map.has(has_file, "GNUmakefile") {
         native_inputs = push_unique(native_inputs, "pkg-config")
+        extra = push(extra, "enableParallelBuilding = true;")
         extra = push(extra, "makeFlags = [ \"PREFIX=$(out)\" ];")
-        reasons = push(reasons, "Makefile -> stdenv.mkDerivation (makeFlags PREFIX=$(out))")
+        reasons = push(reasons, "Makefile -> stdenv.mkDerivation (parallel make + PREFIX=$(out))")
         return ComposeRecipe {
             name: rref.pkg_name,
             version: ver,

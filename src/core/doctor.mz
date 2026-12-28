@@ -187,6 +187,64 @@ pub fn diagnose_error(stderr: str) -> Diagnosis {
         }
     }
 
+    // 4c. Autoconf `configure: error: <name> [library] not found`
+    if Str.contains(stderr, "configure: error:") {
+        for raw_line in Str.lines(stderr) {
+            let ci = Str.find(raw_line, "configure: error:")
+            if ci < 0 { continue }
+            let msg = Str.trim(Str.substr(raw_line, ci + 17, len(raw_line) - (ci + 17)))
+            let mlo = Str.lower(msg)
+            var needle = ""
+            var is_lib = false
+            if Str.ends_with(mlo, " library not found") && len(msg) > 18 {
+                needle = Str.trim(Str.substr(msg, 0, len(msg) - 18))
+                is_lib = true
+            } else if Str.ends_with(mlo, " not found") && len(msg) > 10 {
+                needle = Str.trim(Str.substr(msg, 0, len(msg) - 10))
+            }
+            if len(needle) > 0 {
+                var pkg = find_pkg_for_needle(needle)
+                if len(pkg) == 0 && Str.contains(needle, " ") {
+                    let parts = Str.split(needle, " ")
+                    pkg = find_pkg_for_needle(parts[len(parts) - 1])
+                }
+                var pkgs: [str] = []
+                if len(pkg) > 0 {
+                    pkgs = push(pkgs, pkg)
+                }
+                var kind = if is_lib { "missing_lib" } else { "missing_bin" }
+                if !is_lib && len(pkg) > 0 {
+                    if Str.ends_with(pkg, ".dev") {
+                        kind = "missing_lib"
+                    } else {
+                        for p in Cat.curated_catalog() {
+                            if p.attr == pkg && p.category == "lib" {
+                                kind = "missing_lib"
+                                break
+                            }
+                        }
+                    }
+                }
+                let fix = if len(pkg) > 0 {
+                    if kind == "missing_lib" { "wanix add " + pkg + " pkg-config" } else { "wanix add " + pkg }
+                } else {
+                    "wanix find " + needle
+                }
+                return Diagnosis {
+                    kind: kind,
+                    title: "Autoconf Missing Dependency (" + needle + ")",
+                    explanation: "configure failed because '${needle}' was not found in the build environment.",
+                    fix_cmd: fix,
+                    suggested_pkgs: pkgs,
+                    old_hash: "",
+                    new_hash: "",
+                    untracked_path: "",
+                    auto_fixable: len(pkg) > 0,
+                }
+            }
+        }
+    }
+
     // 5. Missing linker library (`cannot find -lfoo`, macOS `ld: library 'foo' not found`, or `libfoo.so: cannot open shared object`)
     if Str.contains(stderr, "cannot find -l") || (Str.contains(stderr, "library '") && Str.contains(stderr, "' not found")) {
         var lib_name = ""
