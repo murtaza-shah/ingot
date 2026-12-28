@@ -1,6 +1,8 @@
 import std.Fs
 import std.Str
 import std.Test
+import src.compose_ops as ComposeOps
+import src.core.compose as Comp
 import src.core.doctor as Doc
 import src.core.flake as Flake
 import src.mcp as Mcp
@@ -155,5 +157,242 @@ fn test_simd_lookup_snapshots_rollback_and_mcp!() {
     let r1 = Mcp.handle_rpc_line!(dir, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"wanix_find\",\"arguments\":{\"query\":\"rg\"}}}")
     Test.assert_true!(Str.contains(r1, "ripgrep"), "MCP wanix_find resolves rg -> ripgrep")
 
+    let r_list = Mcp.handle_rpc_line!(dir, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}")
+    Test.assert_true!(Str.contains(r_list, "wanix_compose"), "MCP tools/list exposes wanix_compose")
+
     let _ = Fs.remove_all!(dir)
+}
+
+fn test_dynamic_composition_core!() {
+    // 1. URL parsing (GitHub HTTPS, github: ref, shorthand)
+    let r1 = match Comp.parse_repo_url("https://github.com/junegunn/fzf.git", "", "") {
+        Result.Ok(v) => v,
+        Result.Err(e) => { Test.assert_true!(false, "parse_repo_url fzf failed: " + e); return },
+    }
+    Test.assert_eq!(r1.flake_url, "github:junegunn/fzf", "normalizes GitHub HTTPS URL")
+    Test.assert_eq!(r1.pkg_name, "fzf", "extracts sanitized pkg_name")
+
+    let r2 = match Comp.parse_repo_url("eza-community/eza", "v0.20.0", "") {
+        Result.Ok(v) => v,
+        Result.Err(e) => { Test.assert_true!(false, "parse_repo_url shorthand failed: " + e); return },
+    }
+    Test.assert_eq!(r2.flake_url, "github:eza-community/eza/v0.20.0", "shorthand owner/repo + ref")
+
+    // 2. Recipe detection & derivation synthesis across ecosystems
+    let rec_go = Comp.detect_recipe(r1, "abcdef1234567890", "sha256-SRC=", ["go.mod", "go.sum", "Makefile"], [], [])
+    Test.assert_eq!(rec_go.strategy, "go_module", "detects Go module")
+    let nix_go = Comp.render_derivation_nix(rec_go)
+    Test.assert_true!(Str.contains(nix_go, "pkgs.buildGoModule"), "renders buildGoModule")
+    Test.assert_true!(Str.contains(nix_go, "vendorHash = lib.fakeHash;"), "starts with lib.fakeHash")
+
+    // 3. Heal loop: SRI hash mismatch -> patches vendorHash cleanly
+    let hash_err = "error: hash mismatch in fixed-output derivation\n  specified: sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n  got:       sha256-REALVENDORHASH12345678901234567890123456789=\n"
+    let d_hash = Doc.diagnose_error(hash_err)
+    let healed_go = Comp.patch_recipe_from_diagnosis(rec_go, d_hash, "")
+    Test.assert_true!(len(healed_go.1) > 0, "heals vendorHash mismatch")
+    Test.assert_true!(Str.contains(Comp.render_derivation_nix(healed_go.0), "sha256-REALVENDORHASH"), "renders patched vendorHash")
+
+    // 4. Heal loop: macOS Clang missing header + pkg-config -> ncurses.dev
+    let r_nnn = match Comp.parse_repo_url("https://github.com/jarun/nnn", "", "") {
+        Result.Ok(v) => v,
+        Result.Err(_) => return,
+    }
+    let rec_nnn = Comp.detect_recipe(r_nnn, "11112222", "sha256-NNN=", ["Makefile"], [], [])
+    Test.assert_eq!(rec_nnn.strategy, "make_c", "detects Makefile C project")
+    let d_clang = Doc.diagnose_error("src/nnn.c:42:10: fatal error: 'ncurses.h' file not found")
+    Test.assert_eq!(d_clang.kind, "missing_header", "detects macOS clang missing header")
+    let healed_nnn = Comp.patch_recipe_from_diagnosis(rec_nnn, d_clang, "")
+    Test.assert_true!(Str.contains(Comp.render_derivation_nix(healed_nnn.0), "ncurses.dev"), "adds ncurses.dev to buildInputs")
+
+    // 5. Flake passthrough detection (eza)
+    let rec_eza = Comp.detect_recipe(r2, "99998888", "sha256-EZA=", ["flake.nix", "Cargo.toml", "Cargo.lock"], [], [])
+    Test.assert_eq!(rec_eza.strategy, "flake_passthrough", "detects existing flake.nix as passthrough")
+
+    // 6. Pure flake.nix wiring (both composed callPackage and flake passthrough)
+    let base_flake = Flake.generate_flake_nix("demo", ["git"])
+    let wired1 = match Flake.upsert_composed_package(base_flake, "fzf", "pkgs.callPackage ./nix/fzf.nix { }", "", "") {
+        Result.Ok(s) => s,
+        Result.Err(e) => { Test.assert_true!(false, "upsert_composed_package fzf failed: " + e); return },
+    }
+    Test.assert_true!(Str.contains(wired1, "fzf = pkgs.callPackage ./nix/fzf.nix { };"), "wires fzf into packages")
+    Test.assert_true!(Str.contains(wired1, "self.packages.$" + "{pkgs.stdenv.hostPlatform.system}.fzf"), "wires fzf into devShell")
+
+    let wired2 = match Flake.upsert_composed_package(wired1, "eza", "inputs.eza.packages.$" + "{pkgs.stdenv.hostPlatform.system}.default", "eza", "github:eza-community/eza") {
+        Result.Ok(s) => s,
+        Result.Err(e) => { Test.assert_true!(false, "upsert_composed_package eza failed: " + e); return },
+    }
+    Test.assert_true!(Str.contains(wired2, "eza.url = \"github:eza-community/eza\";"), "wires eza flake input")
+
+    // 7. pnpm, yarn, and Gradle mitmCache recipe synthesis
+    let r_pnpm = match Comp.parse_repo_url("https://github.com/vercel/serve", "", "") {
+        Result.Ok(v) => v,
+        Result.Err(_) => return,
+    }
+    let rec_pnpm = Comp.detect_recipe(r_pnpm, "aaaabbbb", "sha256-SRV=", ["package.json", "pnpm-lock.yaml"], [], [])
+    Test.assert_eq!(rec_pnpm.strategy, "node_pnpm", "detects pnpm project")
+    let nix_pnpm = Comp.render_derivation_nix(rec_pnpm)
+    Test.assert_true!(Str.contains(nix_pnpm, "pkgs.fetchPnpmDeps"), "renders fetchPnpmDeps")
+    Test.assert_true!(Str.contains(nix_pnpm, "finalAttrs:"), "uses finalAttrs for pnpm")
+
+    let r_grad = match Comp.parse_repo_url("https://github.com/LMAX-Exchange/disruptor", "", "") {
+        Result.Ok(v) => v,
+        Result.Err(_) => return,
+    }
+    let rec_grad = Comp.detect_recipe(r_grad, "ccccdddd", "sha256-DIS=", ["build.gradle", "gradlew"], [], [])
+    Test.assert_eq!(rec_grad.strategy, "java_gradle", "detects Gradle project")
+    let nix_grad = Comp.render_derivation_nix(rec_grad)
+    Test.assert_true!(Str.contains(nix_grad, "pkgs.gradle.fetchDeps"), "renders gradle.fetchDeps mitmCache")
+    Test.assert_true!(Str.contains(nix_grad, "./disruptor-deps.json"), "references sibling deps.json")
+
+    // 8. --subdir, Helm chart strategy, and --oci container image synthesis
+    let r_helm = match Comp.parse_repo_url("https://github.com/kubernetes/ingress-nginx", "", "ingress-nginx") {
+        Result.Ok(v) => v,
+        Result.Err(_) => return,
+    }
+    let rec_helm = Comp.detect_recipe_in(r_helm, "charts/ingress-nginx", "eeeeffff", "sha256-HLM=", ["Chart.yaml", "values.yaml"], [], [])
+    Test.assert_eq!(rec_helm.strategy, "helm_chart", "detects Chart.yaml as helm_chart")
+    let nix_helm = Comp.render_derivation_nix(rec_helm)
+    Test.assert_true!(Str.contains(nix_helm, "rawSrc + \"/charts/ingress-nginx\""), "wires subdir into src")
+    Test.assert_true!(Str.contains(nix_helm, "helm package"), "renders helm package installPhase")
+
+    let oci_nix = Comp.render_oci_image_nix("nats-server", "0-unstable-1234", "nats-server")
+    Test.assert_true!(Str.contains(oci_nix, "pkgs.dockerTools.buildLayeredImage"), "renders buildLayeredImage")
+    Test.assert_true!(Str.contains(oci_nix, "pkgs.cacert"), "includes cacert for TLS")
+    Test.assert_true!(Str.contains(oci_nix, "/bin/nats-server\""), "sets container Entrypoint")
+    Test.assert_true!(Str.contains(oci_nix, "mkdir -m 1777 -p ./tmp"), "creates /tmp via fakeRootCommands")
+    Test.assert_true!(Str.contains(base_flake, "nixpkgs.legacyPackages."), "uses legacyPackages instead of re-importing nixpkgs")
+
+    // 9. Standalone `wanix oci` JAR + ports + env + cross-arch + nixConfig binary cache
+    Test.assert_eq!(Comp.arch_to_nix_system("linux/amd64"), "x86_64-linux", "maps linux/amd64")
+    Test.assert_eq!(Comp.arch_to_nix_system("linux/arm64"), "aarch64-linux", "maps linux/arm64")
+    let jar_oci = Comp.render_oci_image_spec(Comp.OciSpec {
+        pkg_name: "jsoup",
+        image_name: "jsoup",
+        tag: "1.0",
+        arch: "linux/amd64",
+        is_jar: true,
+        is_static_web: false,
+        entrypoint_bin: "",
+        jar_rel_path: "share/java/jsoup.jar",
+        static_dir: "",
+        ports: ["8080"],
+        envs: ["JAVA_OPTS=-Xmx256m"],
+        extra_pkgs: ["tzdata"],
+        ca_bundle: "certs/corp-ca.pem",
+        from_nixpkgs: false,
+    })
+    Test.assert_true!(Str.contains(jar_oci, "pkgs.jre_minimal"), "JAR OCI includes jre_minimal")
+    Test.assert_true!(Str.contains(jar_oci, "\"-jar\""), "JAR OCI uses java -jar entrypoint")
+    Test.assert_true!(Str.contains(jar_oci, "\"8080/tcp\" = {};"), "OCI exposes port 8080/tcp")
+    Test.assert_true!(Str.contains(jar_oci, "JAVA_OPTS=-Xmx256m"), "OCI includes Env")
+    Test.assert_true!(Str.contains(jar_oci, "corp-ca.pem"), "OCI embeds corporate CA bundle")
+
+    let cached_flake = match Flake.upsert_nix_config(base_flake, "s3://corp-nix-cache?region=us-east-1", "corp-cache:AAAA111122223333=") {
+        Result.Ok(s) => s,
+        Result.Err(e) => { Test.assert_true!(false, "upsert_nix_config failed: " + e); return },
+    }
+    Test.assert_true!(Str.contains(cached_flake, "extra-substituters"), "writes nixConfig extra-substituters")
+    let parsed_subs = Flake.parse_extra_substituters(cached_flake)
+    Test.assert_eq!(len(parsed_subs), 1, "parses 1 configured substituter")
+    Test.assert_eq!(parsed_subs[0], "s3://corp-nix-cache?region=us-east-1", "extracts exact S3 substituter URL")
+
+    // 10. Private GitLab SSH + nested subgroups + --submodules (`flake = false` input mode) + custom nixpkgs
+    let r_gl = match Comp.parse_repo_url_ext("git@gitlab.corp.internal:platform/payments/billing.git", "v2.4.0", "", true) {
+        Result.Ok(v) => v,
+        Result.Err(e) => { Test.assert_true!(false, "parse GitLab SSH failed: " + e); return },
+    }
+    Test.assert_eq!(r_gl.pkg_name, "billing", "extracts repo name from nested GitLab subgroup")
+    Test.assert_true!(r_gl.use_flake_input, "SSH GitLab enables flake=false input mode")
+    Test.assert_eq!(r_gl.flake_url, "git+ssh://git@gitlab.corp.internal/platform/payments/billing.git?ref=v2.4.0&submodules=1", "formats git+ssh URL with ref and submodules=1")
+
+    let rec_gl = Comp.detect_recipe_in(r_gl, "services/api", "1234abcd", "sha256-GL=", ["go.mod", "go.sum"], [], [])
+    let nix_gl = Comp.render_derivation_nix(rec_gl)
+    Test.assert_true!(Str.contains(nix_gl, "{ pkgs, lib, repoSrc, ... }:"), "uses repoSrc arg instead of sandbox fetchgit")
+    Test.assert_true!(Str.contains(nix_gl, "src = repoSrc + \"/services/api\";"), "applies subdir to repoSrc")
+
+    let priv_flake = Flake.generate_flake_nix_with_nixpkgs("releng", ["git"], "git+ssh://git@gitlab.corp.internal/platform/nixpkgs.git?ref=approved-25.05")
+    Test.assert_true!(Str.contains(priv_flake, "git+ssh://git@gitlab.corp.internal/platform/nixpkgs.git?ref=approved-25.05"), "supports private nixpkgs URL")
+    let wired_gl = match Flake.upsert_composed_package_ext(priv_flake, "billing", "pkgs.callPackage ./nix/billing.nix { repoSrc = inputs.billing-src; }", "billing-src", r_gl.flake_url, true) {
+        Result.Ok(s) => s,
+        Result.Err(e) => { Test.assert_true!(false, "upsert non-flake input failed: " + e); return },
+    }
+    Test.assert_true!(Str.contains(wired_gl, "billing-src = { url = \"git+ssh://git@gitlab.corp.internal/platform/payments/billing.git?ref=v2.4.0&submodules=1\"; flake = false; };"), "wires flake = false SSH input")
+
+    // 11. Artifactory / corporate registries (`wanix.toml` [registries]) -> injected into Go/Maven/npm recipes
+    let toml = "[registries]\ngoproxy = \"https://artifactory.corp/artifactory/api/go/go-virtual\"\nmaven = \"https://artifactory.corp/artifactory/maven-virtual\"\nnpm = \"https://artifactory.corp/artifactory/api/npm/npm-virtual/\"\npypi = \"https://artifactory.corp/artifactory/api/pypi/pypi-virtual/simple\"\n"
+    let regs = Comp.parse_wanix_toml_registries(toml)
+    Test.assert_eq!(regs.goproxy, "https://artifactory.corp/artifactory/api/go/go-virtual", "parses goproxy")
+    Test.assert_eq!(regs.maven, "https://artifactory.corp/artifactory/maven-virtual", "parses maven")
+    Test.assert_eq!(regs.npm, "https://artifactory.corp/artifactory/api/npm/npm-virtual/", "parses npm")
+    Test.assert_eq!(regs.pypi, "https://artifactory.corp/artifactory/api/pypi/pypi-virtual/simple", "parses pypi")
+
+    let go_with_reg = Comp.render_derivation_nix(Comp.apply_registries(rec_go, regs))
+    Test.assert_true!(Str.contains(go_with_reg, "GOPROXY = \"https://artifactory.corp/artifactory/api/go/go-virtual\";"), "injects Artifactory GOPROXY into Go derivation")
+    let mvn_rec = Comp.detect_recipe(r1, "1111", "sha256-MVN=", ["pom.xml"], [], [])
+    let mvn_with_reg = Comp.render_derivation_nix(Comp.apply_registries(mvn_rec, regs))
+    Test.assert_true!(Str.contains(mvn_with_reg, "artifactory.corp/artifactory/maven-virtual"), "injects Artifactory Maven mirror settings.xml")
+
+    // 12. CycloneDX 1.5 SBOM & SLSA v1.0 Provenance encoding
+    let sample_prov = ComposeOps.ProvenanceReport {
+        target: ".#acme-api-image",
+        pkg_name: "acme-api-image",
+        source_line: "git+ssh://git@gitlab.corp.internal/platform/acme.git @ 1234abcd",
+        derivation_file: "nix/acme-api.nix",
+        registries: regs,
+        substituters: ["https://artifactory.corp.internal/artifactory/nix-cache"],
+        locked_gradle_deps: 0,
+        total_paths: 1,
+        total_bytes: 7900000,
+        closure: [ComposeOps.ProvenanceItem {
+            store_path: "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-acme-api-image.tar.gz",
+            nar_hash: "sha256-TESTNARHASH=",
+            nar_size: 7900000,
+        }],
+    }
+    let cdx = Mcp.encode_cyclonedx_json(sample_prov)
+    Test.assert_true!(Str.contains(cdx, "\"bomFormat\":\"CycloneDX\""), "emits valid CycloneDX bomFormat")
+    Test.assert_true!(Str.contains(cdx, "\"specVersion\":\"1.5\""), "emits CycloneDX 1.5")
+    Test.assert_true!(Str.contains(cdx, "pkg:nix/acme-api-image.tar.gz"), "includes pkg:nix PURL")
+    Test.assert_true!(Str.contains(cdx, "wanix:registry:goproxy"), "surfaces Artifactory registry in CycloneDX")
+
+    let slsa = Mcp.encode_slsa_json(sample_prov)
+    Test.assert_true!(Str.contains(slsa, "https://in-toto.io/Statement/v1"), "emits in-toto v1 statement")
+    Test.assert_true!(Str.contains(slsa, "https://slsa.dev/provenance/v1"), "emits SLSA v1.0 predicateType")
+    Test.assert_true!(Str.contains(slsa, "sha256-TESTNARHASH="), "includes cryptographic narHash digest")
+
+    // 13. Python FOD wheelhouse (Artifactory PyPI), multi-module Maven, Spring Boot Gradle, Go modRoot, Static Web OCI
+    let py_rec = Comp.detect_recipe(r1, "2222", "sha256-PY=", ["pyproject.toml"], [], [])
+    let py_wh = Comp.apply_registries(py_rec, regs)
+    Test.assert_eq!(py_wh.strategy, "python_wheels", "switches pyproject.toml to FOD python_wheels when Artifactory pypi is set")
+    let py_wh_nix = Comp.render_derivation_nix(py_wh)
+    Test.assert_true!(Str.contains(py_wh_nix, "pip download --dest $out"), "renders FOD pip wheelhouse")
+    Test.assert_true!(Str.contains(py_wh_nix, "PIP_INDEX_URL = \"https://artifactory.corp/artifactory/api/pypi/pypi-virtual/simple\";"), "wires Artifactory PyPI URL")
+
+    Test.assert_true!(Str.contains(mvn_with_reg, "find . -path '*/target/*.jar'"), "multi-module Maven collects nested target JARs")
+    let sb_rec = Comp.detect_recipe(r_grad, "3333", "sha256-SB=", ["build.gradle"], [], ["gradle:bootJar"])
+    Test.assert_true!(Str.contains(Comp.render_derivation_nix(sb_rec), "gradleBuildTask = \"bootJar\";"), "detects Spring Boot bootJar")
+
+    let go_mono = Comp.detect_recipe_in(r1, "cmd/ctl", "4444", "sha256-GM=", ["go.mod", "go.sum"], [], ["go:rel_replace"])
+    let go_mono_nix = Comp.render_derivation_nix(go_mono)
+    Test.assert_true!(Str.contains(go_mono_nix, "modRoot = \"cmd/ctl\";"), "uses modRoot for Go monorepo ../ replace")
+    Test.assert_true!(!Str.contains(go_mono_nix, "rawSrc + \"/cmd/ctl\""), "keeps full repo src for Go ../ replace")
+
+    let spa_oci = Comp.render_oci_image_spec(Comp.OciSpec {
+        pkg_name: "portal",
+        image_name: "portal",
+        tag: "1.0",
+        arch: "linux/amd64",
+        is_jar: false,
+        is_static_web: true,
+        entrypoint_bin: "",
+        jar_rel_path: "",
+        static_dir: "dist",
+        ports: [],
+        envs: [],
+        extra_pkgs: [],
+        ca_bundle: "",
+        from_nixpkgs: false,
+    })
+    Test.assert_true!(Str.contains(spa_oci, "pkgs.nginx"), "static web OCI bundles nginx")
+    Test.assert_true!(Str.contains(spa_oci, "try_files"), "static web OCI configures SPA nginx root")
 }

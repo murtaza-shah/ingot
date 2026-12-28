@@ -4,6 +4,7 @@ import std.Json
 import std.Math
 import std.Str
 import src.cache as Cache
+import src.compose_ops as ComposeOps
 import src.core.catalog as Cat
 import src.core.doctor as Doc
 import src.core.flake as Flake
@@ -110,6 +111,206 @@ pub fn encode_vet_json(v: NixOps.VetResult) -> str {
         Json.entry("kept", Json.encode_bool(v.kept)),
         Json.entry("message", Json.encode_str(v.message)),
         Json.entry("diffs", Json.array(ds)),
+    ])
+}
+
+pub fn encode_compose_json(r: ComposeOps.ComposeResult) -> str {
+    var st_arr: [str] = []
+    for st in r.steps {
+        st_arr = push(st_arr, Json.object([
+            Json.entry("stage", Json.encode_str(st.stage)),
+            Json.entry("ok", Json.encode_bool(st.ok)),
+            Json.entry("ms", Json.encode_i64(st.ms)),
+            Json.entry("detail", Json.encode_str(st.detail)),
+        ]))
+    }
+    return Json.object([
+        Json.entry("status", Json.encode_str(r.status)),
+        Json.entry("name", Json.encode_str(r.name)),
+        Json.entry("subdir", Json.encode_str(r.subdir)),
+        Json.entry("strategy", Json.encode_str(r.strategy)),
+        Json.entry("builder_label", Json.encode_str(r.builder_label)),
+        Json.entry("flake_url", Json.encode_str(r.flake_url)),
+        Json.entry("rev", Json.encode_str(r.rev)),
+        Json.entry("derivation_path", Json.encode_str(r.derivation_path)),
+        Json.entry("derivation_nix", Json.encode_str(r.derivation_nix)),
+        Json.entry("out_path", Json.encode_str(r.out_path)),
+        Json.entry("oci_image_path", Json.encode_str(r.oci_image_path)),
+        Json.entry("attempts", Json.encode_i64(r.attempts)),
+        Json.entry("heals", json_str_arr(r.heals)),
+        Json.entry("steps", Json.array(st_arr)),
+        Json.entry("last_diagnosis", encode_diag_json(r.last_diagnosis)),
+        Json.entry("stderr_tail", Json.encode_str(r.stderr_tail)),
+    ])
+}
+
+pub fn encode_oci_json(r: ComposeOps.OciResult) -> str {
+    return Json.object([
+        Json.entry("status", Json.encode_str(r.status)),
+        Json.entry("pkg_name", Json.encode_str(r.pkg_name)),
+        Json.entry("image_attr", Json.encode_str(r.image_attr)),
+        Json.entry("nix_system", Json.encode_str(r.nix_system)),
+        Json.entry("build_target", Json.encode_str(r.build_target)),
+        Json.entry("file_path", Json.encode_str(r.file_path)),
+        Json.entry("image_nix", Json.encode_str(r.image_nix)),
+        Json.entry("out_path", Json.encode_str(r.out_path)),
+        Json.entry("is_jar", Json.encode_bool(r.is_jar)),
+        Json.entry("entrypoint", Json.encode_str(r.entrypoint)),
+        Json.entry("elapsed_ms", Json.encode_i64(r.elapsed_ms)),
+        Json.entry("note", Json.encode_str(r.note)),
+    ])
+}
+
+pub fn encode_provenance_json(r: ComposeOps.ProvenanceReport) -> str {
+    var cl: [str] = []
+    for it in r.closure {
+        cl = push(cl, Json.object([
+            Json.entry("store_path", Json.encode_str(it.store_path)),
+            Json.entry("nar_hash", Json.encode_str(it.nar_hash)),
+            Json.entry("nar_size", Json.encode_i64(it.nar_size)),
+        ]))
+    }
+    return Json.object([
+        Json.entry("target", Json.encode_str(r.target)),
+        Json.entry("pkg_name", Json.encode_str(r.pkg_name)),
+        Json.entry("source", Json.encode_str(r.source_line)),
+        Json.entry("derivation_file", Json.encode_str(r.derivation_file)),
+        Json.entry("registries", Json.object([
+            Json.entry("goproxy", Json.encode_str(r.registries.goproxy)),
+            Json.entry("maven", Json.encode_str(r.registries.maven)),
+            Json.entry("npm", Json.encode_str(r.registries.npm)),
+            Json.entry("pypi", Json.encode_str(r.registries.pypi)),
+        ])),
+        Json.entry("substituters", json_str_arr(r.substituters)),
+        Json.entry("locked_gradle_deps", Json.encode_i64(r.locked_gradle_deps)),
+        Json.entry("total_paths", Json.encode_i64(r.total_paths)),
+        Json.entry("total_bytes", Json.encode_i64(r.total_bytes)),
+        Json.entry("closure", Json.array(cl)),
+    ])
+}
+
+fn store_path_label(sp: str) -> str {
+    if Str.starts_with(sp, "/nix/store/") && len(sp) > 44 {
+        return Str.substr(sp, 44, len(sp) - 44)
+    }
+    return sp
+}
+
+// Standard CycloneDX 1.5 JSON SBOM (compatible with Dependency-Track, Trivy, Grype, Artifactory Xray, EU CRA / FedRAMP).
+pub fn encode_cyclonedx_json(r: ComposeOps.ProvenanceReport) -> str {
+    var props: [str] = []
+    if len(r.source_line) > 0 {
+        props = push(props, Json.object([Json.entry("name", Json.encode_str("wanix:source")), Json.entry("value", Json.encode_str(r.source_line))]))
+    }
+    if len(r.derivation_file) > 0 {
+        props = push(props, Json.object([Json.entry("name", Json.encode_str("wanix:recipe")), Json.entry("value", Json.encode_str(r.derivation_file))]))
+    }
+    if len(r.registries.goproxy) > 0 {
+        props = push(props, Json.object([Json.entry("name", Json.encode_str("wanix:registry:goproxy")), Json.entry("value", Json.encode_str(r.registries.goproxy))]))
+    }
+    if len(r.registries.maven) > 0 {
+        props = push(props, Json.object([Json.entry("name", Json.encode_str("wanix:registry:maven")), Json.entry("value", Json.encode_str(r.registries.maven))]))
+    }
+    if len(r.registries.npm) > 0 {
+        props = push(props, Json.object([Json.entry("name", Json.encode_str("wanix:registry:npm")), Json.entry("value", Json.encode_str(r.registries.npm))]))
+    }
+    if len(r.registries.pypi) > 0 {
+        props = push(props, Json.object([Json.entry("name", Json.encode_str("wanix:registry:pypi")), Json.entry("value", Json.encode_str(r.registries.pypi))]))
+    }
+    for s in r.substituters {
+        props = push(props, Json.object([Json.entry("name", Json.encode_str("wanix:substituter")), Json.entry("value", Json.encode_str(s))]))
+    }
+    if r.locked_gradle_deps > 0 {
+        props = push(props, Json.object([Json.entry("name", Json.encode_str("wanix:locked_gradle_deps")), Json.entry("value", Json.encode_str(Conv.i64_to_str(r.locked_gradle_deps)))]))
+    }
+
+    var comps: [str] = []
+    for it in r.closure {
+        let lbl = store_path_label(it.store_path)
+        var hashes: [str] = []
+        if len(it.nar_hash) > 0 {
+            hashes = push(hashes, Json.object([
+                Json.entry("alg", Json.encode_str("SHA-256")),
+                Json.entry("content", Json.encode_str(it.nar_hash)),
+            ]))
+        }
+        comps = push(comps, Json.object([
+            Json.entry("type", Json.encode_str("library")),
+            Json.entry("name", Json.encode_str(lbl)),
+            Json.entry("purl", Json.encode_str("pkg:nix/" + lbl)),
+            Json.entry("hashes", Json.array(hashes)),
+            Json.entry("properties", Json.array([
+                Json.object([Json.entry("name", Json.encode_str("nix:store_path")), Json.entry("value", Json.encode_str(it.store_path))]),
+                Json.object([Json.entry("name", Json.encode_str("nix:nar_size")), Json.entry("value", Json.encode_str(Conv.i64_to_str(it.nar_size)))]),
+            ])),
+        ]))
+    }
+
+    return Json.object([
+        Json.entry("bomFormat", Json.encode_str("CycloneDX")),
+        Json.entry("specVersion", Json.encode_str("1.5")),
+        Json.entry("version", Json.encode_i64(1)),
+        Json.entry("metadata", Json.object([
+            Json.entry("tools", Json.array([Json.object([
+                Json.entry("name", Json.encode_str("wanix")),
+                Json.entry("version", Json.encode_str("0.1.0")),
+            ])])),
+            Json.entry("component", Json.object([
+                Json.entry("type", Json.encode_str("application")),
+                Json.entry("name", Json.encode_str(r.pkg_name)),
+                Json.entry("purl", Json.encode_str("pkg:nix/" + r.pkg_name)),
+            ])),
+            Json.entry("properties", Json.array(props)),
+        ])),
+        Json.entry("components", Json.array(comps)),
+    ])
+}
+
+// Standard in-toto v1 / SLSA Provenance v1.0 statement (ready to sign with `cosign attest` in CI).
+pub fn encode_slsa_json(r: ComposeOps.ProvenanceReport) -> str {
+    var subjects: [str] = []
+    var deps: [str] = []
+    for it in r.closure {
+        let lbl = store_path_label(it.store_path)
+        let dig = Json.object([Json.entry("sha256", Json.encode_str(it.nar_hash))])
+        deps = push(deps, Json.object([
+            Json.entry("uri", Json.encode_str("nix:" + it.store_path)),
+            Json.entry("digest", dig),
+        ]))
+        if Str.contains(lbl, r.pkg_name) || len(subjects) == 0 {
+            subjects = push(subjects, Json.object([
+                Json.entry("name", Json.encode_str(lbl)),
+                Json.entry("digest", dig),
+            ]))
+        }
+    }
+    return Json.object([
+        Json.entry("_type", Json.encode_str("https://in-toto.io/Statement/v1")),
+        Json.entry("subject", Json.array(subjects)),
+        Json.entry("predicateType", Json.encode_str("https://slsa.dev/provenance/v1")),
+        Json.entry("predicate", Json.object([
+            Json.entry("buildDefinition", Json.object([
+                Json.entry("buildType", Json.encode_str("https://wanix.dev/nix-flake-compose/v1")),
+                Json.entry("externalParameters", Json.object([
+                    Json.entry("target", Json.encode_str(r.target)),
+                    Json.entry("source", Json.encode_str(r.source_line)),
+                    Json.entry("recipe", Json.encode_str(r.derivation_file)),
+                    Json.entry("substituters", json_str_arr(r.substituters)),
+                    Json.entry("registries", Json.object([
+                        Json.entry("goproxy", Json.encode_str(r.registries.goproxy)),
+                        Json.entry("maven", Json.encode_str(r.registries.maven)),
+                        Json.entry("npm", Json.encode_str(r.registries.npm)),
+                        Json.entry("pypi", Json.encode_str(r.registries.pypi)),
+                    ])),
+                ])),
+                Json.entry("resolvedDependencies", Json.array(deps)),
+            ])),
+            Json.entry("runDetails", Json.object([
+                Json.entry("builder", Json.object([
+                    Json.entry("id", Json.encode_str("https://wanix.dev/builder/nix-sandbox/v1")),
+                ])),
+            ])),
+        ])),
     ])
 }
 
@@ -222,7 +423,72 @@ fn tools_list_json() -> str {
             ])),
         ])),
     ])
-    return Json.object([Json.entry("tools", Json.array([t_find, t_scan, t_add, t_check, t_diag, t_sh2, t_rb]))])
+    let t_compose = Json.object([
+        Json.entry("name", Json.encode_str("wanix_compose")),
+        Json.entry("description", Json.encode_str("Dynamically compose an external Git/GitHub repo by URL (even without flake.nix): prefetches source, detects build system & deps, synthesizes ./nix/<name>.nix, wires flake.nix, and runs a build-diagnose-heal loop to produce a working Nix closure.")),
+        Json.entry("inputSchema", Json.object([
+            Json.entry("type", Json.encode_str("object")),
+            Json.entry("properties", Json.object([
+                Json.entry("url", Json.object([Json.entry("type", Json.encode_str("string"))])),
+                Json.entry("ref", Json.object([Json.entry("type", Json.encode_str("string"))])),
+                Json.entry("name", Json.object([Json.entry("type", Json.encode_str("string"))])),
+                Json.entry("subdir", Json.object([Json.entry("type", Json.encode_str("string"))])),
+                Json.entry("oci", Json.object([Json.entry("type", Json.encode_str("boolean"))])),
+                Json.entry("submodules", Json.object([Json.entry("type", Json.encode_str("boolean"))])),
+                Json.entry("max_retries", Json.object([Json.entry("type", Json.encode_str("integer"))])),
+                Json.entry("dry_run", Json.object([Json.entry("type", Json.encode_str("boolean"))])),
+                Json.entry("project_dir", Json.object([Json.entry("type", Json.encode_str("string"))])),
+            ])),
+            Json.entry("required", Json.array([Json.encode_str("url")])),
+        ])),
+    ])
+    let t_oci = Json.object([
+        Json.entry("name", Json.encode_str("wanix_oci")),
+        Json.entry("description", Json.encode_str("Wrap any composed package, Java JAR, or plain nixpkgs attribute (e.g. nginx) into a minimal, layered OCI container image (supports linux/amd64, linux/arm64, ports, env, extra packages).")),
+        Json.entry("inputSchema", Json.object([
+            Json.entry("type", Json.encode_str("object")),
+            Json.entry("properties", Json.object([
+                Json.entry("package", Json.object([Json.entry("type", Json.encode_str("string"))])),
+                Json.entry("arch", Json.object([Json.entry("type", Json.encode_str("string"))])),
+                Json.entry("entrypoint", Json.object([Json.entry("type", Json.encode_str("string"))])),
+                Json.entry("ports", Json.object([Json.entry("type", Json.encode_str("array")), Json.entry("items", Json.object([Json.entry("type", Json.encode_str("string"))]))])),
+                Json.entry("envs", Json.object([Json.entry("type", Json.encode_str("array")), Json.entry("items", Json.object([Json.entry("type", Json.encode_str("string"))]))])),
+                Json.entry("extra_pkgs", Json.object([Json.entry("type", Json.encode_str("array")), Json.entry("items", Json.object([Json.entry("type", Json.encode_str("string"))]))])),
+                Json.entry("dry_run", Json.object([Json.entry("type", Json.encode_str("boolean"))])),
+                Json.entry("project_dir", Json.object([Json.entry("type", Json.encode_str("string"))])),
+            ])),
+            Json.entry("required", Json.array([Json.encode_str("package")])),
+        ])),
+    ])
+    let t_cache = Json.object([
+        Json.entry("name", Json.encode_str("wanix_cache")),
+        Json.entry("description", Json.encode_str("Configure a private Nix binary cache (S3, GCS S3-interop, Artifactory HTTPS, Attic) in flake.nix (`action: setup`) or push signed closures (`action: push`).")),
+        Json.entry("inputSchema", Json.object([
+            Json.entry("type", Json.encode_str("object")),
+            Json.entry("properties", Json.object([
+                Json.entry("action", Json.object([Json.entry("type", Json.encode_str("string"))])),
+                Json.entry("url", Json.object([Json.entry("type", Json.encode_str("string"))])),
+                Json.entry("public_key", Json.object([Json.entry("type", Json.encode_str("string"))])),
+                Json.entry("target", Json.object([Json.entry("type", Json.encode_str("string"))])),
+                Json.entry("secret_key", Json.object([Json.entry("type", Json.encode_str("string"))])),
+                Json.entry("project_dir", Json.object([Json.entry("type", Json.encode_str("string"))])),
+            ])),
+            Json.entry("required", Json.array([Json.encode_str("action"), Json.encode_str("url")])),
+        ])),
+    ])
+    let t_prov = Json.object([
+        Json.entry("name", Json.encode_str("wanix_provenance")),
+        Json.entry("description", Json.encode_str("Generate a Security & Audit Provenance / SBOM report (`format`: json | cyclonedx | slsa) for a flake target, surfacing Artifactory registry policy (wanix.toml), binary caches, source pins, and every transitive /nix/store path + narHash.")),
+        Json.entry("inputSchema", Json.object([
+            Json.entry("type", Json.encode_str("object")),
+            Json.entry("properties", Json.object([
+                Json.entry("target", Json.object([Json.entry("type", Json.encode_str("string"))])),
+                Json.entry("format", Json.object([Json.entry("type", Json.encode_str("string"))])),
+                Json.entry("project_dir", Json.object([Json.entry("type", Json.encode_str("string"))])),
+            ])),
+        ])),
+    ])
+    return Json.object([Json.entry("tools", Json.array([t_find, t_scan, t_add, t_check, t_diag, t_sh2, t_rb, t_compose, t_oci, t_cache, t_prov]))])
 }
 
 pub fn handle_rpc_line!(default_dir: str, line: str) -> str {
@@ -313,6 +579,90 @@ pub fn handle_rpc_line!(default_dir: str, line: str) -> str {
                     Json.entry("rolled_back_id", Json.encode_i64(sn.id)),
                     Json.entry("label", Json.encode_str(sn.label)),
                 ]), false)),
+                Result.Err(e) => return rpc_ok(id_raw, tool_res(e, true)),
+            }
+        }
+        if name == "wanix_compose" {
+            let url = Json.as_str(Json.get(args, "url"))
+            let ref_s = if Json.has(args, "ref") { Json.as_str(Json.get(args, "ref")) } else { "" }
+            let nm_s = if Json.has(args, "name") { Json.as_str(Json.get(args, "name")) } else { "" }
+            let sub_s = if Json.has(args, "subdir") { Json.as_str(Json.get(args, "subdir")) } else { "" }
+            let want_oci = if Json.has(args, "oci") { Json.as_bool(Json.get(args, "oci")) } else { false }
+            let want_submods = if Json.has(args, "submodules") { Json.as_bool(Json.get(args, "submodules")) } else { false }
+            let retries = if Json.has(args, "max_retries") { Json.as_i64(Json.get(args, "max_retries")) } else { 4 }
+            let dry = if Json.has(args, "dry_run") { Json.as_bool(Json.get(args, "dry_run")) } else { false }
+            match ComposeOps.compose_repo_full!(dir, url, ref_s, nm_s, sub_s, want_oci, want_submods, retries, dry) {
+                Result.Ok(res) => return rpc_ok(id_raw, tool_res(encode_compose_json(res), res.status == "error")),
+                Result.Err(e) => return rpc_ok(id_raw, tool_res(e, true)),
+            }
+        }
+        if name == "wanix_oci" {
+            let pkg = Json.as_str(Json.get(args, "package"))
+            let arch = if Json.has(args, "arch") { Json.as_str(Json.get(args, "arch")) } else { "" }
+            let ep = if Json.has(args, "entrypoint") { Json.as_str(Json.get(args, "entrypoint")) } else { "" }
+            let dry = if Json.has(args, "dry_run") { Json.as_bool(Json.get(args, "dry_run")) } else { false }
+            var ports: [str] = []
+            if Json.has(args, "ports") && Json.kind(Json.get(args, "ports")) == "array" {
+                let pa = Json.get(args, "ports")
+                for i in Json.len(pa) { ports = push(ports, Json.as_str(Json.index(pa, i))) }
+            }
+            var envs: [str] = []
+            if Json.has(args, "envs") && Json.kind(Json.get(args, "envs")) == "array" {
+                let ea = Json.get(args, "envs")
+                for i in Json.len(ea) { envs = push(envs, Json.as_str(Json.index(ea, i))) }
+            }
+            var extras: [str] = []
+            if Json.has(args, "extra_pkgs") && Json.kind(Json.get(args, "extra_pkgs")) == "array" {
+                let xa = Json.get(args, "extra_pkgs")
+                for i in Json.len(xa) { extras = push(extras, Json.as_str(Json.index(xa, i))) }
+            }
+            match ComposeOps.compose_oci!(dir, pkg, arch, ep, ports, envs, extras, dry) {
+                Result.Ok(res) => return rpc_ok(id_raw, tool_res(encode_oci_json(res), false)),
+                Result.Err(e) => return rpc_ok(id_raw, tool_res(e, true)),
+            }
+        }
+        if name == "wanix_cache" {
+            let act = Json.as_str(Json.get(args, "action"))
+            let url = Json.as_str(Json.get(args, "url"))
+            if act == "setup" {
+                let pk = if Json.has(args, "public_key") { Json.as_str(Json.get(args, "public_key")) } else { "" }
+                match Cache.setup_cache!(dir, url, pk) {
+                    Result.Ok(fp) => return rpc_ok(id_raw, tool_res(Json.object([
+                        Json.entry("status", Json.encode_str("ok")),
+                        Json.entry("flake_path", Json.encode_str(fp)),
+                        Json.entry("substituter", Json.encode_str(url)),
+                    ]), false)),
+                    Result.Err(e) => return rpc_ok(id_raw, tool_res(e, true)),
+                }
+            }
+            if act == "push" {
+                let tgt = if Json.has(args, "target") { Json.as_str(Json.get(args, "target")) } else { ".#" }
+                let sk = if Json.has(args, "secret_key") { Json.as_str(Json.get(args, "secret_key")) } else { "" }
+                match Cache.push_cache!(dir, url, tgt, sk) {
+                    Result.Ok(pair) => return rpc_ok(id_raw, tool_res(Json.object([
+                        Json.entry("status", Json.encode_str("ok")),
+                        Json.entry("message", Json.encode_str(pair.0)),
+                        Json.entry("elapsed_ms", Json.encode_i64(pair.1)),
+                    ]), false)),
+                    Result.Err(e) => return rpc_ok(id_raw, tool_res(e, true)),
+                }
+            }
+            return rpc_ok(id_raw, tool_res("unknown action: " + act + " (use setup or push)", true))
+        }
+        if name == "wanix_provenance" {
+            let tgt = if Json.has(args, "target") { Json.as_str(Json.get(args, "target")) } else { ".#" }
+            let fmt = if Json.has(args, "format") { Str.lower(Str.trim(Json.as_str(Json.get(args, "format")))) } else { "json" }
+            match ComposeOps.generate_provenance!(dir, tgt) {
+                Result.Ok(rep) => {
+                    let body = if fmt == "cyclonedx" || fmt == "cdx" {
+                        encode_cyclonedx_json(rep)
+                    } else if fmt == "slsa" || fmt == "in-toto" {
+                        encode_slsa_json(rep)
+                    } else {
+                        encode_provenance_json(rep)
+                    }
+                    return rpc_ok(id_raw, tool_res(body, false))
+                },
                 Result.Err(e) => return rpc_ok(id_raw, tool_res(e, true)),
             }
         }

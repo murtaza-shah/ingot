@@ -1,0 +1,1272 @@
+import std.Map
+import std.Str
+import src.core.doctor as Doc
+
+// 100% Pure Dynamic Composition Engine for wanix.
+// Parses Git/GitHub URLs, detects build system & dependencies from scanned files,
+// synthesizes standard Nix derivations (`./nix/<name>.nix`), and patches recipes
+// from Nix build error diagnoses (SRI hash mismatches, missing headers/libs/bins).
+
+pub struct RegistryConfig {
+    goproxy: str,
+    maven: str,
+    npm: str,
+    pypi: str,
+    ca_bundle: str,  // optional path to corporate root CA PEM (e.g. "certs/corp-ca.pem")
+}
+
+pub fn empty_registries() -> RegistryConfig {
+    return RegistryConfig { goproxy: "", maven: "", npm: "", pypi: "", ca_bundle: "" }
+}
+
+// Pure parser for `wanix.toml` `[registries]` section (Artifactory / corporate age-gated mirrors + CA).
+pub fn parse_wanix_toml_registries(toml: str) -> RegistryConfig {
+    var regs = empty_registries()
+    var in_reg = false
+    for raw in Str.lines(toml) {
+        let t = Str.trim(raw)
+        if len(t) == 0 || Str.starts_with(t, "#") { continue }
+        if Str.starts_with(t, "[") {
+            in_reg = t == "[registries]"
+            continue
+        }
+        if !in_reg { continue }
+        let eq = Str.find(t, "=")
+        if eq <= 0 { continue }
+        let k = Str.lower(Str.trim(Str.substr(t, 0, eq)))
+        var v = Str.trim(Str.substr(t, eq + 1, len(t) - eq - 1))
+        v = Str.replace(v, "\"", "")
+        v = Str.replace(v, "'", "")
+        v = Str.trim(v)
+        if k == "goproxy" { regs.goproxy = v }
+        if k == "maven" { regs.maven = v }
+        if k == "npm" { regs.npm = v }
+        if k == "pypi" { regs.pypi = v }
+        if k == "ca_bundle" || k == "ca" { regs.ca_bundle = v }
+    }
+    return regs
+}
+
+// Inject corporate/Artifactory registry mirrors & CA bundle into a ComposeRecipe so every dependency fetch
+// honors internal age-gating & firewall scanning.
+pub fn apply_registries(rec: ComposeRecipe, regs: RegistryConfig) -> ComposeRecipe {
+    var next = rec
+    if rec.strategy == "go_module" && len(regs.goproxy) > 0 {
+        next.extra_lines = push_unique(next.extra_lines, "GOPROXY = \"" + regs.goproxy + "\";")
+        next.reasons = push(next.reasons, "registry(goproxy) -> " + regs.goproxy)
+    }
+    if rec.strategy == "java_maven" && len(regs.maven) > 0 {
+        let settings_expr = "mvnParameters = \"-s $" + "{pkgs.writeText \"settings.xml\" ''<settings><mirrors><mirror><id>corp</id><mirrorOf>*</mirrorOf><url>" + regs.maven + "</url></mirror></mirrors></settings>''} -DskipTests\";"
+        var filtered: [str] = []
+        for ln in next.extra_lines {
+            if !Str.starts_with(ln, "mvnParameters") {
+                filtered = push(filtered, ln)
+            }
+        }
+        next.extra_lines = push(filtered, settings_expr)
+        next.reasons = push(next.reasons, "registry(maven) -> " + regs.maven)
+    }
+    if (rec.strategy == "node_npm" || rec.strategy == "node_pnpm" || rec.strategy == "node_yarn") && len(regs.npm) > 0 {
+        next.extra_lines = push_unique(next.extra_lines, "npm_config_registry = \"" + regs.npm + "\";")
+        next.reasons = push(next.reasons, "registry(npm) -> " + regs.npm)
+    }
+    if (rec.strategy == "python_pyproject" || rec.strategy == "python_wheels") && len(regs.pypi) > 0 {
+        // When an internal Artifactory PyPI is configured, switch to FOD wheelhouse mode so
+        // internal/audited wheels (even ones absent from nixpkgs) are fetched & hash-locked!
+        if rec.strategy == "python_pyproject" {
+            next.strategy = "python_wheels"
+            next.builder_label = "pkgs.stdenv.mkDerivation (FOD Python wheelhouse -> Artifactory PyPI)"
+            next.vendor_hash = "lib.fakeHash"
+            next.native_build_inputs = ["python312", "python312Packages.pip"]
+            next.extra_lines = []
+        }
+        next.extra_lines = push_unique(next.extra_lines, "PIP_INDEX_URL = \"" + regs.pypi + "\";")
+        next.reasons = push(next.reasons, "registry(pypi) -> " + regs.pypi)
+    }
+    if len(regs.ca_bundle) > 0 {
+        next.extra_lines = push_unique(next.extra_lines, "SSL_CERT_FILE = ./../" + regs.ca_bundle + ";")
+        next.extra_lines = push_unique(next.extra_lines, "NODE_EXTRA_CA_CERTS = ./../" + regs.ca_bundle + ";")
+        next.reasons = push(next.reasons, "ca_bundle -> " + regs.ca_bundle)
+    }
+    return next
+}
+
+pub struct RepoRef {
+    raw_url: str,
+    flake_url: str,        // e.g. "github:junegunn/fzf" or "git+ssh://git@gitlab.corp/a/b/repo.git?ref=v1&submodules=1"
+    host: str,             // "github", "gitlab", "git"
+    owner: str,
+    repo: str,
+    ref_name: str,         // optional branch/tag/rev
+    pkg_name: str,         // sanitized nix attr name
+    use_flake_input: bool, // true for SSH / private GitLab / submodules -> fetched via `flake = false` input outside sandbox!
+}
+
+pub struct ComposeRecipe {
+    name: str,
+    version: str,
+    flake_url: str,
+    host: str,
+    owner: str,
+    repo: str,
+    subdir: str,            // optional subdirectory inside repo (for monorepos / charts)
+    rev: str,
+    nar_hash: str,
+    use_flake_input: bool,  // true -> `{ pkgs, lib, src, ... }:` passed from `inputs.<name>-src`
+    strategy: str,          // "flake_passthrough", "helm_chart", "rust_cargo", "go_module", "cmake", "make_c", "zig", "python_pyproject", "node_npm", "node_pnpm", "node_yarn", "java_maven", "java_gradle", "unknown"
+    builder_label: str,
+    native_build_inputs: [str],
+    build_inputs: [str],
+    vendor_hash: str,       // "lib.fakeHash" or "sha256-..."
+    cargo_has_lock: bool,
+    extra_lines: [str],     // extra derivation attrs (e.g. doCheck = false;)
+    reasons: [str],
+}
+
+pub fn clean_subdir(raw: str) -> str {
+    var s = Str.trim(raw)
+    while Str.starts_with(s, "./") { s = Str.substr(s, 2, len(s) - 2) }
+    while Str.starts_with(s, "/") { s = Str.substr(s, 1, len(s) - 1) }
+    while Str.ends_with(s, "/") { s = Str.substr(s, 0, len(s) - 1) }
+    return s
+}
+
+pub fn subdir_basename(sub: str) -> str {
+    let s = clean_subdir(sub)
+    if len(s) == 0 { return "" }
+    let parts = Str.split(s, "/")
+    return sanitize_pkg_name(parts[len(parts) - 1])
+}
+
+fn push_unique(arr: [str], val: str) -> [str] {
+    let v = Str.trim(val)
+    if len(v) == 0 { return arr }
+    for x in arr {
+        if x == v { return arr }
+    }
+    return push(arr, v)
+}
+
+fn is_ident_char(ch: str) -> bool {
+    let ok = "abcdefghijklmnopqrstuvwxyz0123456789-_"
+    return Str.contains(ok, ch)
+}
+
+pub fn sanitize_pkg_name(raw: str) -> str {
+    let lo = Str.lower(Str.trim(raw))
+    var out = ""
+    var i = 0
+    while i < len(lo) {
+        let ch = Str.substr(lo, i, 1)
+        if is_ident_char(ch) {
+            out = out + ch
+        } else if ch == "." || ch == " " || ch == "/" {
+            out = out + "-"
+        }
+        i += 1
+    }
+    if len(out) == 0 { return "composed-pkg" }
+    return out
+}
+
+fn strip_suffix(s: str, suf: str) -> str {
+    if Str.ends_with(s, suf) && len(s) > len(suf) {
+        return Str.substr(s, 0, len(s) - len(suf))
+    }
+    return s
+}
+
+fn append_query_param(url: str, key: str, val: str) -> str {
+    let sep = if Str.contains(url, "?") { "&" } else { "?" }
+    return url + sep + key + "=" + val
+}
+
+// Parse a GitHub/GitLab/SSH/Self-hosted Git URL or flake ref into a normalized RepoRef.
+pub fn parse_repo_url(raw: str, ref_override: str, name_override: str) -> Result<RepoRef, str> {
+    return parse_repo_url_ext(raw, ref_override, name_override, false)
+}
+
+pub fn parse_repo_url_ext(raw: str, ref_override: str, name_override: str, submodules: bool) -> Result<RepoRef, str> {
+    var s = Str.trim(raw)
+    if len(s) == 0 {
+        return Result.Err("empty repository URL")
+    }
+    while Str.ends_with(s, "/") {
+        s = Str.substr(s, 0, len(s) - 1)
+    }
+
+    var host = "git"
+    var owner = ""
+    var repo = ""
+    var ref_name = Str.trim(ref_override)
+    var use_flake_input = submodules
+    var git_ssh_or_http_url = ""
+
+    // 1. SCP-style SSH URL: git@gitlab.corp.internal:group/subgroup/repo.git
+    if Str.starts_with(s, "git@") && Str.contains(s, ":") && !Str.starts_with(s, "git+ssh://") {
+        let col = Str.find(s, ":")
+        let host_part = Str.substr(s, 0, col)
+        let path_part = Str.substr(s, col + 1, len(s) - col - 1)
+        let parts = Str.split(path_part, "/")
+        if len(parts) < 2 {
+            return Result.Err("invalid SSH Git URL: " + raw)
+        }
+        owner = parts[0]
+        repo = strip_suffix(parts[len(parts) - 1], ".git")
+        host = if Str.contains(Str.lower(host_part), "gitlab") { "gitlab" } else { "git" }
+        use_flake_input = true
+        git_ssh_or_http_url = "git+ssh://" + host_part + "/" + path_part
+    } else if Str.starts_with(s, "ssh://") || Str.starts_with(s, "git+ssh://") {
+        let base = if Str.starts_with(s, "git+ssh://") { s } else { "git+" + s }
+        let no_q = if Str.contains(base, "?") { Str.substr(base, 0, Str.find(base, "?")) } else { base }
+        let parts = Str.split(no_q, "/")
+        if len(parts) > 0 { repo = strip_suffix(parts[len(parts) - 1], ".git") }
+        if len(parts) > 1 { owner = parts[len(parts) - 2] }
+        host = if Str.contains(Str.lower(base), "gitlab") { "gitlab" } else { "git" }
+        use_flake_input = true
+        git_ssh_or_http_url = base
+    } else if Str.starts_with(s, "github:") {
+        host = "github"
+        let rest = Str.substr(s, 7, len(s) - 7)
+        let parts = Str.split(rest, "/")
+        if len(parts) < 2 {
+            return Result.Err("invalid github: ref (expected github:owner/repo): " + raw)
+        }
+        owner = parts[0]
+        repo = strip_suffix(parts[1], ".git")
+        if len(ref_name) == 0 && len(parts) >= 3 {
+            ref_name = parts[2]
+        }
+    } else if Str.starts_with(s, "gitlab:") {
+        host = "gitlab"
+        let rest = Str.substr(s, 7, len(s) - 7)
+        let parts = Str.split(rest, "/")
+        if len(parts) < 2 {
+            return Result.Err("invalid gitlab: ref (expected gitlab:owner/repo): " + raw)
+        }
+        owner = parts[0]
+        repo = strip_suffix(parts[1], ".git")
+        if len(ref_name) == 0 && len(parts) >= 3 {
+            ref_name = parts[2]
+        }
+    } else if Str.starts_with(s, "https://github.com/") || Str.starts_with(s, "http://github.com/") {
+        host = "github"
+        let cut = if Str.starts_with(s, "https://github.com/") { 19 } else { 18 }
+        let rest = Str.substr(s, cut, len(s) - cut)
+        let parts = Str.split(rest, "/")
+        if len(parts) < 2 {
+            return Result.Err("invalid GitHub URL (expected https://github.com/owner/repo): " + raw)
+        }
+        owner = parts[0]
+        repo = strip_suffix(parts[1], ".git")
+        if len(ref_name) == 0 && len(parts) >= 4 && (parts[2] == "tree" || parts[2] == "commit") {
+            ref_name = parts[3]
+        }
+    } else if Str.starts_with(s, "https://gitlab.com/") || Str.starts_with(s, "http://gitlab.com/") {
+        host = "gitlab"
+        let cut = if Str.starts_with(s, "https://gitlab.com/") { 19 } else { 18 }
+        let rest = Str.substr(s, cut, len(s) - cut)
+        let parts = Str.split(rest, "/")
+        if len(parts) < 2 {
+            return Result.Err("invalid GitLab URL: " + raw)
+        }
+        // Support nested GitLab subgroups (e.g. gitlab.com/group/subgroup/repo)
+        owner = parts[0]
+        repo = strip_suffix(parts[len(parts) - 1], ".git")
+        if len(parts) > 2 {
+            use_flake_input = true
+            git_ssh_or_http_url = "git+" + s
+        }
+    } else if Str.starts_with(s, "https://") || Str.starts_with(s, "http://") || Str.starts_with(s, "git+") {
+        // Self-hosted GitLab / corporate Git HTTPS (supports arbitrary nested subgroups!)
+        let no_q = if Str.contains(s, "?") { Str.substr(s, 0, Str.find(s, "?")) } else { s }
+        let parts = Str.split(no_q, "/")
+        if len(parts) > 0 {
+            repo = strip_suffix(parts[len(parts) - 1], ".git")
+        }
+        if len(parts) > 1 {
+            owner = parts[len(parts) - 2]
+        }
+        host = if Str.contains(Str.lower(s), "gitlab") { "gitlab" } else { "git" }
+        use_flake_input = true
+        git_ssh_or_http_url = if Str.starts_with(s, "git+") { s } else { "git+" + s }
+    } else {
+        // Support shorthand `owner/repo`
+        let parts = Str.split(s, "/")
+        if len(parts) == 2 && len(parts[0]) > 0 && len(parts[1]) > 0 {
+            host = "github"
+            owner = parts[0]
+            repo = strip_suffix(parts[1], ".git")
+        } else {
+            return Result.Err("unsupported URL format (use https://..., git@host:group/repo.git, or github:owner/repo): " + raw)
+        }
+    }
+
+    var flake_url = if len(git_ssh_or_http_url) > 0 {
+        git_ssh_or_http_url
+    } else if host == "github" {
+        if submodules {
+            "git+https://github.com/" + owner + "/" + repo + ".git"
+        } else if len(ref_name) > 0 {
+            "github:" + owner + "/" + repo + "/" + ref_name
+        } else {
+            "github:" + owner + "/" + repo
+        }
+    } else if host == "gitlab" {
+        if submodules {
+            "git+https://gitlab.com/" + owner + "/" + repo + ".git"
+        } else if len(ref_name) > 0 {
+            "gitlab:" + owner + "/" + repo + "/" + ref_name
+        } else {
+            "gitlab:" + owner + "/" + repo
+        }
+    } else if Str.starts_with(s, "git+") {
+        s
+    } else {
+        "git+" + s
+    }
+
+    if Str.starts_with(flake_url, "git+") {
+        if len(ref_name) > 0 && !Str.contains(flake_url, "ref=") && !Str.contains(flake_url, "rev=") {
+            flake_url = append_query_param(flake_url, "ref", ref_name)
+        }
+        if submodules && !Str.contains(flake_url, "submodules=") {
+            flake_url = append_query_param(flake_url, "submodules", "1")
+        }
+    }
+
+    let chosen_name = if len(Str.trim(name_override)) > 0 {
+        sanitize_pkg_name(name_override)
+    } else {
+        sanitize_pkg_name(repo)
+    }
+
+    return Result.Ok(RepoRef {
+        raw_url: s,
+        flake_url: flake_url,
+        host: host,
+        owner: owner,
+        repo: repo,
+        ref_name: ref_name,
+        pkg_name: chosen_name,
+        use_flake_input: use_flake_input,
+    })
+}
+
+fn map_header_or_pc_to_pkg(token: str) -> str {
+    let lo = Str.lower(token)
+    if Str.contains(lo, "sqlite3") { return "sqlite.dev" }
+    if Str.contains(lo, "ncurses") || Str.contains(lo, "curses.h") { return "ncurses.dev" }
+    if Str.contains(lo, "readline") { return "readline.dev" }
+    if Str.contains(lo, "pcre2") { return "pcre2.dev" }
+    if Str.contains(lo, "openssl") || Str.contains(lo, "ssl.h") || Str.contains(lo, "crypto.h") { return "openssl.dev" }
+    if Str.contains(lo, "curl") { return "curl.dev" }
+    if Str.contains(lo, "zlib") || Str.contains(lo, "zlib.h") { return "zlib.dev" }
+    if Str.contains(lo, "raylib") { return "raylib" }
+    if Str.contains(lo, "sdl2") { return "SDL2" }
+    if Str.contains(lo, "libxml") { return "libxml2.dev" }
+    if Str.contains(lo, "ffi.h") || Str.contains(lo, "libffi") { return "libffi.dev" }
+    return ""
+}
+
+// Pure recipe detector: maps scanned files, C headers, and pkg-config tokens -> ComposeRecipe.
+pub fn detect_recipe(
+    rref: RepoRef,
+    rev: str,
+    nar_hash: str,
+    files: [str],
+    c_headers: [str],
+    pc_tokens: [str]
+) -> ComposeRecipe {
+    return detect_recipe_in(rref, "", rev, nar_hash, files, c_headers, pc_tokens)
+}
+
+pub fn detect_recipe_in(
+    rref: RepoRef,
+    subdir_raw: str,
+    rev: str,
+    nar_hash: str,
+    files: [str],
+    c_headers: [str],
+    pc_tokens: [str]
+) -> ComposeRecipe {
+    let subdir = clean_subdir(subdir_raw)
+    var has_file: Map<str, bool> = Map.new()
+    for f in files {
+        has_file = Map.set(has_file, f, true)
+    }
+
+    let short_rev = if len(rev) > 7 { Str.substr(rev, 0, 7) } else if len(rev) > 0 { rev } else { "dev" }
+    let ver = "0-unstable-" + short_rev
+
+    var native_inputs: [str] = []
+    var build_inputs: [str] = []
+    var extra: [str] = []
+    var reasons: [str] = []
+
+    // Detect C/system library dependencies from headers & pkg-config references.
+    for h in c_headers {
+        let p = map_header_or_pc_to_pkg(h)
+        if len(p) > 0 {
+            build_inputs = push_unique(build_inputs, p)
+            reasons = push_unique(reasons, "header -> " + p)
+        }
+    }
+    for pc in pc_tokens {
+        let p = map_header_or_pc_to_pkg(pc)
+        if len(p) > 0 {
+            build_inputs = push_unique(build_inputs, p)
+            reasons = push_unique(reasons, "pkg-config -> " + p)
+        }
+    }
+
+    // 1. Existing flake.nix (at repo root) -> passthrough!
+    if len(subdir) == 0 && Map.has(has_file, "flake.nix") {
+        reasons = push(reasons, "flake.nix detected -> direct flake passthrough")
+        return ComposeRecipe {
+            name: rref.pkg_name,
+            version: ver,
+            flake_url: rref.flake_url,
+            host: rref.host,
+            owner: rref.owner,
+            repo: rref.repo,
+            subdir: subdir,
+            rev: rev,
+            nar_hash: nar_hash,
+            use_flake_input: rref.use_flake_input,
+            strategy: "flake_passthrough",
+            builder_label: "flake input passthrough",
+            native_build_inputs: [],
+            build_inputs: [],
+            vendor_hash: "",
+            cargo_has_lock: false,
+            extra_lines: [],
+            reasons: reasons,
+        }
+    }
+
+    // 1b. Helm Chart (Chart.yaml)
+    if Map.has(has_file, "Chart.yaml") {
+        native_inputs = push_unique(native_inputs, "kubernetes-helm")
+        extra = push(extra, "dontConfigure = true;")
+        extra = push(extra, "buildPhase = ''\n    runHook preBuild\n    export HELM_CACHE_HOME=\"$TMPDIR/helm-cache\"\n    export HELM_CONFIG_HOME=\"$TMPDIR/helm-config\"\n    export HELM_DATA_HOME=\"$TMPDIR/helm-data\"\n    helm lint . || true\n    runHook postBuild\n  '';")
+        extra = push(extra, "installPhase = ''\n    runHook preInstall\n    mkdir -p $out\n    helm package . --destination $out\n    runHook postInstall\n  '';")
+        reasons = push(reasons, "Chart.yaml -> kubernetes-helm (helm lint + helm package)")
+        return ComposeRecipe {
+            name: rref.pkg_name,
+            version: ver,
+            flake_url: rref.flake_url,
+            host: rref.host,
+            owner: rref.owner,
+            repo: rref.repo,
+            subdir: subdir,
+            rev: rev,
+            nar_hash: nar_hash,
+            use_flake_input: rref.use_flake_input,
+            strategy: "helm_chart",
+            builder_label: "pkgs.stdenv.mkDerivation (helm package)",
+            native_build_inputs: native_inputs,
+            build_inputs: build_inputs,
+            vendor_hash: "",
+            cargo_has_lock: false,
+            extra_lines: extra,
+            reasons: reasons,
+        }
+    }
+
+    // 2. Rust (Cargo.toml)
+    if Map.has(has_file, "Cargo.toml") {
+        let has_lock = Map.has(has_file, "Cargo.lock")
+        native_inputs = push_unique(native_inputs, "pkg-config")
+        extra = push(extra, "doCheck = false;")
+        reasons = push(reasons, if has_lock { "Cargo.toml + Cargo.lock -> buildRustPackage (cargoLock)" } else { "Cargo.toml -> buildRustPackage (cargoHash)" })
+        return ComposeRecipe {
+            name: rref.pkg_name,
+            version: ver,
+            flake_url: rref.flake_url,
+            host: rref.host,
+            owner: rref.owner,
+            repo: rref.repo,
+            subdir: subdir,
+            rev: rev,
+            nar_hash: nar_hash,
+            use_flake_input: rref.use_flake_input,
+            strategy: "rust_cargo",
+            builder_label: "pkgs.rustPlatform.buildRustPackage",
+            native_build_inputs: native_inputs,
+            build_inputs: build_inputs,
+            vendor_hash: if has_lock { "" } else { "lib.fakeHash" },
+            cargo_has_lock: has_lock,
+            extra_lines: extra,
+            reasons: reasons,
+        }
+    }
+
+    // 3. Go (go.mod) — if go.mod has relative `replace => ../` inside a --subdir monorepo, use modRoot!
+    if Map.has(has_file, "go.mod") {
+        extra = push(extra, "doCheck = false;")
+        var has_rel_replace = false
+        for t in pc_tokens {
+            if t == "go:rel_replace" { has_rel_replace = true }
+        }
+        if len(subdir) > 0 && has_rel_replace {
+            extra = push(extra, "modRoot = \"" + subdir + "\";")
+            reasons = push(reasons, "go.mod (monorepo ../ replace) -> buildGoModule with modRoot = " + subdir)
+        } else {
+            reasons = push(reasons, "go.mod -> buildGoModule (vendorHash auto-healed)")
+        }
+        return ComposeRecipe {
+            name: rref.pkg_name,
+            version: ver,
+            flake_url: rref.flake_url,
+            host: rref.host,
+            owner: rref.owner,
+            repo: rref.repo,
+            subdir: if has_rel_replace { "" } else { subdir },
+            rev: rev,
+            nar_hash: nar_hash,
+            use_flake_input: rref.use_flake_input,
+            strategy: "go_module",
+            builder_label: "pkgs.buildGoModule",
+            native_build_inputs: native_inputs,
+            build_inputs: build_inputs,
+            vendor_hash: "lib.fakeHash",
+            cargo_has_lock: false,
+            extra_lines: extra,
+            reasons: reasons,
+        }
+    }
+
+    // 4. CMake (CMakeLists.txt)
+    if Map.has(has_file, "CMakeLists.txt") {
+        native_inputs = push_unique(native_inputs, "cmake")
+        native_inputs = push_unique(native_inputs, "ninja")
+        native_inputs = push_unique(native_inputs, "pkg-config")
+        reasons = push(reasons, "CMakeLists.txt -> stdenv.mkDerivation (cmake + ninja)")
+        return ComposeRecipe {
+            name: rref.pkg_name,
+            version: ver,
+            flake_url: rref.flake_url,
+            host: rref.host,
+            owner: rref.owner,
+            repo: rref.repo,
+            subdir: subdir,
+            rev: rev,
+            nar_hash: nar_hash,
+            use_flake_input: rref.use_flake_input,
+            strategy: "cmake",
+            builder_label: "pkgs.stdenv.mkDerivation (cmake)",
+            native_build_inputs: native_inputs,
+            build_inputs: build_inputs,
+            vendor_hash: "",
+            cargo_has_lock: false,
+            extra_lines: extra,
+            reasons: reasons,
+        }
+    }
+
+    // 5. Zig (build.zig) — honor minimum_zig_version from build.zig.zon if detected
+    if Map.has(has_file, "build.zig") {
+        var zig_hook = "zig.hook"
+        for t in pc_tokens {
+            if t == "zig_ver:0.13" { zig_hook = "zig_0_13.hook" }
+            if t == "zig_ver:0.14" { zig_hook = "zig_0_14.hook" }
+            if t == "zig_ver:0.15" { zig_hook = "zig_0_15.hook" }
+            if t == "zig_ver:0.16" { zig_hook = "zig_0_16.hook" }
+        }
+        native_inputs = push_unique(native_inputs, zig_hook)
+        reasons = push(reasons, "build.zig -> stdenv.mkDerivation (" + zig_hook + ")")
+        return ComposeRecipe {
+            name: rref.pkg_name,
+            version: ver,
+            flake_url: rref.flake_url,
+            host: rref.host,
+            owner: rref.owner,
+            repo: rref.repo,
+            subdir: subdir,
+            rev: rev,
+            nar_hash: nar_hash,
+            use_flake_input: rref.use_flake_input,
+            strategy: "zig",
+            builder_label: "pkgs.stdenv.mkDerivation (" + zig_hook + ")",
+            native_build_inputs: native_inputs,
+            build_inputs: build_inputs,
+            vendor_hash: "",
+            cargo_has_lock: false,
+            extra_lines: extra,
+            reasons: reasons,
+        }
+    }
+
+    // 6. Python (pyproject.toml) — checked before generic Makefile (e.g. yt-dlp has both)
+    if Map.has(has_file, "pyproject.toml") {
+        var build_sys: [str] = ["hatchling", "setuptools"]
+        var py_deps: [str] = []
+        for t in pc_tokens {
+            if t == "py_build:hatch-vcs" {
+                build_sys = push_unique(build_sys, "hatch-vcs")
+                extra = push_unique(extra, "env.SETUPTOOLS_SCM_PRETEND_VERSION = \"0.0.1\";")
+            }
+            if t == "py_build:hatch-fancy-pypi-readme" {
+                build_sys = push_unique(build_sys, "hatch-fancy-pypi-readme")
+            }
+            if t == "py_build:setuptools-scm" {
+                build_sys = push_unique(build_sys, "setuptools-scm")
+                extra = push_unique(extra, "env.SETUPTOOLS_SCM_PRETEND_VERSION = \"0.0.1\";")
+            }
+            if t == "py_build:flit-core" {
+                build_sys = push_unique(build_sys, "flit-core")
+            }
+            if t == "py_build:poetry-core" {
+                build_sys = push_unique(build_sys, "poetry-core")
+            }
+            if Str.starts_with(t, "py_dep:") {
+                let dep = Str.substr(t, 7, len(t) - 7)
+                py_deps = push_unique(py_deps, dep)
+            }
+        }
+        extra = push(extra, "pyproject = true;")
+        extra = push(extra, "build-system = with pkgs.python3Packages; [ " + Str.join(build_sys, " ") + " ];")
+        if len(py_deps) > 0 {
+            extra = push(extra, "dependencies = with pkgs.python3Packages; [ " + Str.join(py_deps, " ") + " ];")
+        }
+        extra = push(extra, "doCheck = false;")
+        reasons = push(reasons, "pyproject.toml -> python3Packages.buildPythonApplication")
+        return ComposeRecipe {
+            name: rref.pkg_name,
+            version: ver,
+            flake_url: rref.flake_url,
+            host: rref.host,
+            owner: rref.owner,
+            repo: rref.repo,
+            subdir: subdir,
+            rev: rev,
+            nar_hash: nar_hash,
+            use_flake_input: rref.use_flake_input,
+            strategy: "python_pyproject",
+            builder_label: "pkgs.python3Packages.buildPythonApplication",
+            native_build_inputs: native_inputs,
+            build_inputs: build_inputs,
+            vendor_hash: "",
+            cargo_has_lock: false,
+            extra_lines: extra,
+            reasons: reasons,
+        }
+    }
+
+    // 6b. Python Wheelhouse (`requirements.txt` without `pyproject.toml`) -> FOD pip wheelhouse!
+    if Map.has(has_file, "requirements.txt") {
+        native_inputs = push_unique(native_inputs, "python312")
+        native_inputs = push_unique(native_inputs, "python312Packages.pip")
+        reasons = push(reasons, "requirements.txt -> FOD Python wheelhouse (pip download + offline venv)")
+        return ComposeRecipe {
+            name: rref.pkg_name,
+            version: ver,
+            flake_url: rref.flake_url,
+            host: rref.host,
+            owner: rref.owner,
+            repo: rref.repo,
+            subdir: subdir,
+            rev: rev,
+            nar_hash: nar_hash,
+            use_flake_input: rref.use_flake_input,
+            strategy: "python_wheels",
+            builder_label: "pkgs.stdenv.mkDerivation (FOD Python wheelhouse)",
+            native_build_inputs: native_inputs,
+            build_inputs: build_inputs,
+            vendor_hash: "lib.fakeHash",
+            cargo_has_lock: false,
+            extra_lines: extra,
+            reasons: reasons,
+        }
+    }
+
+    // 7. Node.js — pnpm / yarn / npm (detected by lockfile)
+    if Map.has(has_file, "package.json") {
+        if Map.has(has_file, "pnpm-lock.yaml") {
+            native_inputs = push_unique(native_inputs, "nodejs_22")
+            native_inputs = push_unique(native_inputs, "pnpm")
+            native_inputs = push_unique(native_inputs, "pnpmConfigHook")
+            native_inputs = push_unique(native_inputs, "npmHooks.npmInstallHook")
+            extra = push(extra, "HUSKY = \"0\";")
+            extra = push(extra, "buildPhase = ''\n    runHook preBuild\n    if grep -q '\"build\"' package.json; then pnpm run build; elif grep -q '\"compile\"' package.json; then pnpm run compile; fi\n    runHook postBuild\n  '';")
+            reasons = push(reasons, "package.json + pnpm-lock.yaml -> fetchPnpmDeps + pnpmConfigHook")
+            return ComposeRecipe {
+                name: rref.pkg_name,
+                version: ver,
+                flake_url: rref.flake_url,
+                host: rref.host,
+                owner: rref.owner,
+                repo: rref.repo,
+                subdir: subdir,
+                rev: rev,
+                nar_hash: nar_hash,
+            use_flake_input: rref.use_flake_input,
+                strategy: "node_pnpm",
+                builder_label: "pkgs.fetchPnpmDeps + pnpmConfigHook",
+                native_build_inputs: native_inputs,
+                build_inputs: build_inputs,
+                vendor_hash: "lib.fakeHash",
+                cargo_has_lock: false,
+                extra_lines: extra,
+                reasons: reasons,
+            }
+        }
+        if Map.has(has_file, "yarn.lock") {
+            native_inputs = push_unique(native_inputs, "nodejs_22")
+            native_inputs = push_unique(native_inputs, "yarn")
+            native_inputs = push_unique(native_inputs, "yarnConfigHook")
+            native_inputs = push_unique(native_inputs, "npmHooks.npmInstallHook")
+            extra = push(extra, "HUSKY = \"0\";")
+            extra = push(extra, "buildPhase = ''\n    runHook preBuild\n    if grep -q '\"build\"' package.json; then yarn --offline build; fi\n    runHook postBuild\n  '';")
+            reasons = push(reasons, "package.json + yarn.lock -> fetchYarnDeps + yarnConfigHook")
+            return ComposeRecipe {
+                name: rref.pkg_name,
+                version: ver,
+                flake_url: rref.flake_url,
+                host: rref.host,
+                owner: rref.owner,
+                repo: rref.repo,
+                subdir: subdir,
+                rev: rev,
+                nar_hash: nar_hash,
+            use_flake_input: rref.use_flake_input,
+                strategy: "node_yarn",
+                builder_label: "pkgs.fetchYarnDeps + yarnConfigHook",
+                native_build_inputs: native_inputs,
+                build_inputs: build_inputs,
+                vendor_hash: "lib.fakeHash",
+                cargo_has_lock: false,
+                extra_lines: extra,
+                reasons: reasons,
+            }
+        }
+        extra = push(extra, "HUSKY = \"0\";")
+        extra = push(extra, "dontNpmBuild = false;")
+        reasons = push(reasons, "package.json -> buildNpmPackage (npmDepsHash auto-healed)")
+        return ComposeRecipe {
+            name: rref.pkg_name,
+            version: ver,
+            flake_url: rref.flake_url,
+            host: rref.host,
+            owner: rref.owner,
+            repo: rref.repo,
+            subdir: subdir,
+            rev: rev,
+            nar_hash: nar_hash,
+            use_flake_input: rref.use_flake_input,
+            strategy: "node_npm",
+            builder_label: "pkgs.buildNpmPackage",
+            native_build_inputs: native_inputs,
+            build_inputs: build_inputs,
+            vendor_hash: "lib.fakeHash",
+            cargo_has_lock: false,
+            extra_lines: extra,
+            reasons: reasons,
+        }
+    }
+
+    // 8. Java Maven (pom.xml — supports both single-module and multi-module repos + Spring Boot fat JARs)
+    if Map.has(has_file, "pom.xml") {
+        extra = push(extra, "mvnParameters = \"-DskipTests\";")
+        extra = push(extra, "installPhase = ''\n    runHook preInstall\n    mkdir -p $out/share/java\n    find . -path '*/target/*.jar' ! -name 'original-*.jar' ! -name '*-sources.jar' ! -name '*-javadoc.jar' -exec cp {} $out/share/java/ \\;\n    runHook postInstall\n  '';")
+        reasons = push(reasons, "pom.xml -> maven.buildMavenPackage (multi-module JAR install + mvnHash auto-healed)")
+        return ComposeRecipe {
+            name: rref.pkg_name,
+            version: ver,
+            flake_url: rref.flake_url,
+            host: rref.host,
+            owner: rref.owner,
+            repo: rref.repo,
+            subdir: subdir,
+            rev: rev,
+            nar_hash: nar_hash,
+            use_flake_input: rref.use_flake_input,
+            strategy: "java_maven",
+            builder_label: "pkgs.maven.buildMavenPackage",
+            native_build_inputs: native_inputs,
+            build_inputs: build_inputs,
+            vendor_hash: "lib.fakeHash",
+            cargo_has_lock: false,
+            extra_lines: extra,
+            reasons: reasons,
+        }
+    }
+
+    // 9. Java Gradle (build.gradle / build.gradle.kts) with offline mitmCache + Spring Boot / ShadowJar detection
+    if Map.has(has_file, "build.gradle") || Map.has(has_file, "build.gradle.kts") {
+        native_inputs = push_unique(native_inputs, "gradle")
+        native_inputs = push_unique(native_inputs, "jdk21")
+        var grad_task = "jar"
+        for t in pc_tokens {
+            if t == "gradle:bootJar" { grad_task = "bootJar" }
+            if t == "gradle:shadowJar" && grad_task == "jar" { grad_task = "shadowJar" }
+        }
+        extra = push(extra, "gradleBuildTask = \"" + grad_task + "\";")
+        extra = push(extra, "gradleFlags = [ \"--no-daemon\" \"-x\" \"test\" \"-Dorg.gradle.java.home=$" + "{pkgs.jdk21}\" ];")
+        extra = push(extra, "installPhase = ''\n    runHook preInstall\n    mkdir -p $out/share/java\n    find . -path '*/build/libs/*.jar' ! -name '*-plain.jar' ! -name '*-sources.jar' ! -name '*-javadoc.jar' -exec cp {} $out/share/java/ \\;\n    runHook postInstall\n  '';")
+        reasons = push(reasons, "build.gradle -> stdenv.mkDerivation (gradle.fetchDeps mitmCache + " + grad_task + ")")
+        return ComposeRecipe {
+            name: rref.pkg_name,
+            version: ver,
+            flake_url: rref.flake_url,
+            host: rref.host,
+            owner: rref.owner,
+            repo: rref.repo,
+            subdir: subdir,
+            rev: rev,
+            nar_hash: nar_hash,
+            use_flake_input: rref.use_flake_input,
+            strategy: "java_gradle",
+            builder_label: "pkgs.stdenv.mkDerivation (gradle mitmCache)",
+            native_build_inputs: native_inputs,
+            build_inputs: build_inputs,
+            vendor_hash: "",
+            cargo_has_lock: false,
+            extra_lines: extra,
+            reasons: reasons,
+        }
+    }
+
+    // 10. Makefile / C CLI (generic fallback after language-specific manifests)
+    if Map.has(has_file, "Makefile") || Map.has(has_file, "GNUmakefile") {
+        native_inputs = push_unique(native_inputs, "pkg-config")
+        extra = push(extra, "makeFlags = [ \"PREFIX=$(out)\" ];")
+        reasons = push(reasons, "Makefile -> stdenv.mkDerivation (makeFlags PREFIX=$(out))")
+        return ComposeRecipe {
+            name: rref.pkg_name,
+            version: ver,
+            flake_url: rref.flake_url,
+            host: rref.host,
+            owner: rref.owner,
+            repo: rref.repo,
+            subdir: subdir,
+            rev: rev,
+            nar_hash: nar_hash,
+            use_flake_input: rref.use_flake_input,
+            strategy: "make_c",
+            builder_label: "pkgs.stdenv.mkDerivation (make)",
+            native_build_inputs: native_inputs,
+            build_inputs: build_inputs,
+            vendor_hash: "",
+            cargo_has_lock: false,
+            extra_lines: extra,
+            reasons: reasons,
+        }
+    }
+
+    reasons = push(reasons, "no recognized build manifest found; generated stdenv.mkDerivation template")
+    return ComposeRecipe {
+        name: rref.pkg_name,
+        version: ver,
+        flake_url: rref.flake_url,
+        host: rref.host,
+        owner: rref.owner,
+        repo: rref.repo,
+        subdir: subdir,
+        rev: rev,
+        nar_hash: nar_hash,
+        use_flake_input: rref.use_flake_input,
+        strategy: "unknown",
+        builder_label: "pkgs.stdenv.mkDerivation (template)",
+        native_build_inputs: native_inputs,
+        build_inputs: build_inputs,
+        vendor_hash: "",
+        cargo_has_lock: false,
+        extra_lines: extra,
+        reasons: reasons,
+    }
+}
+
+fn render_pkg_list(items: [str]) -> str {
+    if len(items) == 0 {
+        return "[ ]"
+    }
+    return "with pkgs; [ " + Str.join(items, " ") + " ]"
+}
+
+fn render_src_expr(rec: ComposeRecipe) -> str {
+    let h = if len(rec.nar_hash) > 0 { "\"" + rec.nar_hash + "\"" } else { "lib.fakeHash" }
+    if rec.host == "github" && len(rec.owner) > 0 && len(rec.repo) > 0 {
+        return "pkgs.fetchFromGitHub {\n" +
+            "    owner = \"" + rec.owner + "\";\n" +
+            "    repo = \"" + rec.repo + "\";\n" +
+            "    rev = \"" + rec.rev + "\";\n" +
+            "    hash = " + h + ";\n" +
+            "  }"
+    }
+    if rec.host == "gitlab" && len(rec.owner) > 0 && len(rec.repo) > 0 {
+        return "pkgs.fetchFromGitLab {\n" +
+            "    owner = \"" + rec.owner + "\";\n" +
+            "    repo = \"" + rec.repo + "\";\n" +
+            "    rev = \"" + rec.rev + "\";\n" +
+            "    hash = " + h + ";\n" +
+            "  }"
+    }
+    return "pkgs.fetchgit {\n" +
+        "    url = \"" + rec.flake_url + "\";\n" +
+        "    rev = \"" + rec.rev + "\";\n" +
+        "    hash = " + h + ";\n" +
+        "  }"
+}
+
+fn render_hash_val(h: str) -> str {
+    if len(h) == 0 || h == "lib.fakeHash" {
+        return "lib.fakeHash"
+    }
+    return "\"" + h + "\""
+}
+
+// Synthesize a clean, standalone, `pkgs.callPackage ./nix/<name>.nix {}`-compatible derivation.
+pub fn render_derivation_nix(rec: ComposeRecipe) -> str {
+    let sub_comment = if len(rec.subdir) > 0 { " (subdir: " + rec.subdir + ")" } else { "" }
+    var header = if rec.use_flake_input {
+        let let_block = if len(rec.subdir) > 0 {
+            "let\n  src = repoSrc + \"/" + rec.subdir + "\";\nin\n"
+        } else {
+            "let\n  src = repoSrc;\nin\n"
+        }
+        "# Generated by wanix compose (" + rec.strategy + ", flake=false SSH/private input)" + sub_comment + "\n" +
+        "# Source: " + rec.flake_url + " @ " + rec.rev + "\n" +
+        "{ pkgs, lib, repoSrc, ... }:\n\n" +
+        let_block
+    } else {
+        let src_binding = if len(rec.subdir) > 0 {
+            "  rawSrc = " + render_src_expr(rec) + ";\n" +
+            "  src = rawSrc + \"/" + rec.subdir + "\";\n"
+        } else {
+            "  src = " + render_src_expr(rec) + ";\n"
+        }
+        "# Generated by wanix compose (" + rec.strategy + ")" + sub_comment + "\n" +
+        "# Source: " + rec.flake_url + " @ " + rec.rev + "\n" +
+        "{ pkgs, lib, ... }:\n\n" +
+        "let\n" +
+        src_binding +
+        "in\n"
+    }
+
+    // Special two-stage FOD wheelhouse derivation for Python wheels (works with internal Artifactory PyPI!)
+    if rec.strategy == "python_wheels" {
+        var extra_env = ""
+        for ln in rec.extra_lines {
+            extra_env = extra_env + "    " + ln + "\n"
+        }
+        let wh_src = if rec.use_flake_input {
+            let s_bind = if len(rec.subdir) > 0 { "repoSrc + \"/" + rec.subdir + "\"" } else { "repoSrc" }
+            "# Generated by wanix compose (python_wheels FOD wheelhouse)\n" +
+            "# Source: " + rec.flake_url + " @ " + rec.rev + "\n" +
+            "{ pkgs, lib, repoSrc, ... }:\n\nlet\n  src = " + s_bind + ";\n"
+        } else {
+            let s_bind = if len(rec.subdir) > 0 {
+                "rawSrc = " + render_src_expr(rec) + ";\n  src = rawSrc + \"/" + rec.subdir + "\";"
+            } else {
+                "src = " + render_src_expr(rec) + ";"
+            }
+            "# Generated by wanix compose (python_wheels FOD wheelhouse)\n" +
+            "# Source: " + rec.flake_url + " @ " + rec.rev + "\n" +
+            "{ pkgs, lib, ... }:\n\nlet\n  " + s_bind + "\n"
+        }
+        return wh_src +
+            "  wheelhouse = pkgs.stdenvNoCC.mkDerivation {\n" +
+            "    pname = \"" + rec.name + "-wheelhouse\";\n" +
+            "    version = \"" + rec.version + "\";\n" +
+            "    inherit src;\n" +
+            "    nativeBuildInputs = with pkgs; [ python312 python312Packages.pip cacert ];\n" +
+            extra_env +
+            "    outputHashMode = \"recursive\";\n" +
+            "    outputHashAlgo = \"sha256\";\n" +
+            "    outputHash = " + render_hash_val(rec.vendor_hash) + ";\n" +
+            "    buildPhase = ''\n" +
+            "      mkdir -p $out\n" +
+            "      export HOME=$TMPDIR\n" +
+            "      if [ -f requirements.txt ]; then\n" +
+            "        pip download --dest $out -r requirements.txt\n" +
+            "      else\n" +
+            "        pip download --dest $out .\n" +
+            "      fi\n" +
+            "    '';\n" +
+            "    dontInstall = true;\n" +
+            "  };\n" +
+            "in\n" +
+            "pkgs.stdenv.mkDerivation {\n" +
+            "  pname = \"" + rec.name + "\";\n" +
+            "  version = \"" + rec.version + "\";\n" +
+            "  inherit src;\n" +
+            "  nativeBuildInputs = (with pkgs; [ python312 python312Packages.pip ]) ++ lib.optionals pkgs.stdenv.isLinux [ pkgs.autoPatchelfHook ];\n" +
+            "  buildInputs = [ pkgs.stdenv.cc.cc.lib ];\n" +
+            "  dontConfigure = true;\n" +
+            "  buildPhase = ''\n" +
+            "    runHook preBuild\n" +
+            "    python3 -m venv $out\n" +
+            "    if [ -f requirements.txt ]; then\n" +
+            "      $out/bin/pip install --no-index --find-links $" + "{wheelhouse} -r requirements.txt\n" +
+            "    fi\n" +
+            "    if [ -f pyproject.toml ] || [ -f setup.py ]; then\n" +
+            "      $out/bin/pip install --no-index --find-links $" + "{wheelhouse} --no-build-isolation .\n" +
+            "    fi\n" +
+            "    runHook postBuild\n" +
+            "  '';\n" +
+            "  dontInstall = true;\n" +
+            "}\n"
+    }
+
+    let builder = if rec.strategy == "rust_cargo" {
+        "pkgs.rustPlatform.buildRustPackage"
+    } else if rec.strategy == "go_module" {
+        "pkgs.buildGoModule"
+    } else if rec.strategy == "python_pyproject" {
+        "pkgs.python3Packages.buildPythonApplication"
+    } else if rec.strategy == "node_npm" {
+        "pkgs.buildNpmPackage"
+    } else if rec.strategy == "java_maven" {
+        "pkgs.maven.buildMavenPackage"
+    } else {
+        "pkgs.stdenv.mkDerivation"
+    }
+
+    var body: [str] = []
+    body = push(body, "  pname = \"" + rec.name + "\";")
+    body = push(body, "  version = \"" + rec.version + "\";")
+    body = push(body, "  inherit src;")
+
+    if rec.strategy == "rust_cargo" {
+        if rec.cargo_has_lock {
+            body = push(body, "  cargoLock.lockFile = src + \"/Cargo.lock\";")
+        } else {
+            body = push(body, "  cargoHash = " + render_hash_val(rec.vendor_hash) + ";")
+        }
+    } else if rec.strategy == "go_module" {
+        body = push(body, "  vendorHash = " + render_hash_val(rec.vendor_hash) + ";")
+    } else if rec.strategy == "node_npm" {
+        body = push(body, "  npmDepsHash = " + render_hash_val(rec.vendor_hash) + ";")
+    } else if rec.strategy == "node_pnpm" {
+        body = push(body, "  pnpmDeps = pkgs.fetchPnpmDeps {\n    inherit (finalAttrs) pname version src;\n    fetcherVersion = 5;\n    hash = " + render_hash_val(rec.vendor_hash) + ";\n  };")
+    } else if rec.strategy == "node_yarn" {
+        body = push(body, "  yarnOfflineCache = pkgs.fetchYarnDeps {\n    yarnLock = finalAttrs.src + \"/yarn.lock\";\n    hash = " + render_hash_val(rec.vendor_hash) + ";\n  };")
+    } else if rec.strategy == "java_maven" {
+        body = push(body, "  mvnHash = " + render_hash_val(rec.vendor_hash) + ";")
+    } else if rec.strategy == "java_gradle" {
+        body = push(body, "  mitmCache = pkgs.gradle.fetchDeps {\n    pkg = finalAttrs.finalPackage;\n    data = ./" + rec.name + "-deps.json;\n  };")
+    }
+
+    if len(rec.native_build_inputs) > 0 {
+        body = push(body, "  nativeBuildInputs = " + render_pkg_list(rec.native_build_inputs) + ";")
+    }
+    if len(rec.build_inputs) > 0 {
+        body = push(body, "  buildInputs = " + render_pkg_list(rec.build_inputs) + ";")
+    }
+    for ln in rec.extra_lines {
+        body = push(body, "  " + ln)
+    }
+
+    let uses_final_attrs = rec.strategy == "node_pnpm" || rec.strategy == "node_yarn" || rec.strategy == "java_gradle"
+    if uses_final_attrs {
+        return header + builder + " (finalAttrs: {\n" + Str.join(body, "\n") + "\n})\n"
+    }
+    return header + builder + " {\n" + Str.join(body, "\n") + "\n}\n"
+}
+
+// Synthesize a minimal, reproducible, multi-layer OCI container image wrapping a composed package.
+pub struct OciSpec {
+    pkg_name: str,
+    image_name: str,
+    tag: str,
+    arch: str,           // "", "host", "linux/amd64", "linux/arm64"
+    is_jar: bool,
+    is_static_web: bool, // true when package outputs dist/ or build/ static web assets -> served by nginx
+    entrypoint_bin: str,
+    jar_rel_path: str,   // e.g. "share/java/jsoup-1.24.2-SNAPSHOT.jar"
+    static_dir: str,     // e.g. "dist" or "build"
+    ports: [str],        // e.g. ["8080", "4222"]
+    envs: [str],         // e.g. ["PORT=8080"]
+    extra_pkgs: [str],   // e.g. ["tzdata", "curl"]
+    ca_bundle: str,      // optional corporate CA path from wanix.toml
+    from_nixpkgs: bool,
+}
+
+pub fn arch_to_nix_system(arch: str) -> str {
+    let a = Str.lower(Str.trim(arch))
+    if a == "linux/amd64" || a == "amd64" || a == "x86_64-linux" {
+        return "x86_64-linux"
+    }
+    if a == "linux/arm64" || a == "arm64" || a == "aarch64-linux" {
+        return "aarch64-linux"
+    }
+    if a == "darwin/arm64" || a == "aarch64-darwin" {
+        return "aarch64-darwin"
+    }
+    if a == "darwin/amd64" || a == "x86_64-darwin" {
+        return "x86_64-darwin"
+    }
+    return ""
+}
+
+pub fn render_oci_image_spec(spec: OciSpec) -> str {
+    var contents: [str] = ["pkg", "pkgs.cacert"]
+    if spec.is_jar {
+        contents = push_unique(contents, "pkgs.jre_minimal")
+    }
+    if spec.is_static_web {
+        contents = push_unique(contents, "pkgs.nginx")
+    }
+    for ep in spec.extra_pkgs {
+        let t = Str.trim(ep)
+        if len(t) > 0 {
+            let expr = if Str.starts_with(t, "pkgs.") { t } else { "pkgs." + t }
+            contents = push_unique(contents, expr)
+        }
+    }
+
+    let ep_line = if spec.is_static_web && len(spec.static_dir) > 0 {
+        "    Entrypoint = [ \"$" + "{pkgs.nginx}/bin/nginx\" \"-g\" \"daemon off;\" \"-c\" \"$" + "{pkgs.writeText \"nginx.conf\" ''pid /tmp/nginx.pid; error_log /dev/stderr; events {} http { access_log /dev/stdout; client_body_temp_path /tmp/body; proxy_temp_path /tmp/proxy; fastcgi_temp_path /tmp/fastcgi; uwsgi_temp_path /tmp/uwsgi; scgi_temp_path /tmp/scgi; include $" + "{pkgs.nginx}/conf/mime.types; server { listen 8080; root $" + "{pkg}/" + spec.static_dir + "; index index.html; location / { try_files \\$uri \\$uri/ /index.html; } } }''}\" ];"
+    } else if spec.is_jar && len(spec.jar_rel_path) > 0 {
+        "    Entrypoint = [ \"$" + "{pkgs.jre_minimal}/bin/java\" \"-jar\" \"$" + "{pkg}/" + spec.jar_rel_path + "\" ];"
+    } else {
+        let ep = if len(Str.trim(spec.entrypoint_bin)) > 0 { Str.trim(spec.entrypoint_bin) } else { spec.pkg_name }
+        let ep_expr = if Str.starts_with(ep, "/") { ep } else { "$" + "{pkg}/bin/" + ep }
+        "    Entrypoint = [ \"" + ep_expr + "\" ];"
+    }
+
+    var envs = spec.envs
+    if len(spec.ca_bundle) > 0 {
+        envs = push_unique(envs, "SSL_CERT_FILE=/etc/ssl/certs/ca-bundle.crt")
+        envs = push_unique(envs, "NODE_EXTRA_CA_CERTS=/etc/ssl/certs/ca-bundle.crt")
+    } else {
+        envs = push_unique(envs, "SSL_CERT_FILE=$" + "{pkgs.cacert}/etc/ssl/certs/ca-bundle.crt")
+    }
+    var ports = spec.ports
+    if spec.is_static_web && len(ports) == 0 {
+        ports = ["8080"]
+    }
+
+    var cfg_lines: [str] = [ep_line]
+    if len(envs) > 0 {
+        var qenvs: [str] = []
+        for ev in envs {
+            let t = Str.trim(ev)
+            if len(t) > 0 { qenvs = push(qenvs, "\"" + t + "\"") }
+        }
+        if len(qenvs) > 0 {
+            cfg_lines = push(cfg_lines, "    Env = [ " + Str.join(qenvs, " ") + " ];")
+        }
+    }
+    if len(ports) > 0 {
+        var plines: [str] = []
+        for p in ports {
+            let t = Str.trim(p)
+            if len(t) > 0 {
+                let key = if Str.contains(t, "/") { t } else { t + "/tcp" }
+                plines = push(plines, "      \"" + key + "\" = {};")
+            }
+        }
+        if len(plines) > 0 {
+            cfg_lines = push(cfg_lines, "    ExposedPorts = {\n" + Str.join(plines, "\n") + "\n    };")
+        }
+    }
+
+    // Always create /tmp (1777) via fakeRootCommands; if corporate CA bundle is set, append it to Mozilla CAs.
+    let fake_root = if len(spec.ca_bundle) > 0 {
+        "  fakeRootCommands = ''\n    mkdir -m 1777 -p ./tmp\n    mkdir -p ./etc/ssl/certs\n    cat $" + "{pkgs.cacert}/etc/ssl/certs/ca-bundle.crt $" + "{./../" + spec.ca_bundle + "} > ./etc/ssl/certs/ca-bundle.crt\n  '';\n"
+    } else {
+        "  fakeRootCommands = ''\n    mkdir -m 1777 -p ./tmp\n  '';\n"
+    }
+
+    let tag = if len(Str.trim(spec.tag)) > 0 { spec.tag } else { "latest" }
+    return "# Generated by wanix oci\n" +
+        "{ pkgs, pkg }:\n\n" +
+        "pkgs.dockerTools.buildLayeredImage {\n" +
+        "  name = \"" + spec.image_name + "\";\n" +
+        "  tag = \"" + tag + "\";\n" +
+        "  contents = [ " + Str.join(contents, " ") + " ];\n" +
+        fake_root +
+        "  config = {\n" +
+        Str.join(cfg_lines, "\n") + "\n" +
+        "  };\n" +
+        "}\n"
+}
+
+pub fn render_oci_image_nix(pkg_name: str, version: str, entrypoint_bin: str) -> str {
+    return render_oci_image_spec(OciSpec {
+        pkg_name: pkg_name,
+        image_name: pkg_name,
+        tag: version,
+        arch: "",
+        is_jar: false,
+        is_static_web: false,
+        entrypoint_bin: entrypoint_bin,
+        jar_rel_path: "",
+        static_dir: "",
+        ports: [],
+        envs: [],
+        extra_pkgs: [],
+        ca_bundle: "",
+        from_nixpkgs: false,
+    })
+}
+
+// Pure heal step: given a Nix error diagnosis (and optional fallback package from SIMD find),
+// returns (patched_recipe, heal_note). If heal_note is "", no automatic patch applied.
+pub fn patch_recipe_from_diagnosis(rec: ComposeRecipe, diag: Doc.Diagnosis, fallback_pkg: str) -> (ComposeRecipe, str) {
+    var next = rec
+
+    if diag.kind == "sri_hash_mismatch" && len(diag.new_hash) > 0 {
+        // Distinguish source hash mismatch vs vendor/cargo/npm/mvn hash mismatch.
+        if len(rec.nar_hash) > 0 && diag.old_hash == rec.nar_hash {
+            next.nar_hash = diag.new_hash
+            return (next, "patched src hash -> " + diag.new_hash)
+        }
+        if rec.strategy == "go_module" || rec.strategy == "node_npm" || rec.strategy == "node_pnpm" || rec.strategy == "node_yarn" || rec.strategy == "java_maven" || rec.strategy == "python_wheels" || (rec.strategy == "rust_cargo" && !rec.cargo_has_lock) {
+            if next.vendor_hash != diag.new_hash {
+                next.vendor_hash = diag.new_hash
+                return (next, "patched vendor/deps hash -> " + diag.new_hash)
+            }
+        }
+        if next.nar_hash != diag.new_hash {
+            next.nar_hash = diag.new_hash
+            return (next, "patched src hash -> " + diag.new_hash)
+        }
+    }
+
+    if diag.kind == "missing_header" || diag.kind == "missing_lib" {
+        var added: [str] = []
+        for p in diag.suggested_pkgs {
+            if p == "pkg-config" {
+                let before = len(next.native_build_inputs)
+                next.native_build_inputs = push_unique(next.native_build_inputs, p)
+                if len(next.native_build_inputs) > before { added = push(added, p) }
+            } else {
+                let before = len(next.build_inputs)
+                next.build_inputs = push_unique(next.build_inputs, p)
+                if len(next.build_inputs) > before { added = push(added, p) }
+            }
+        }
+        if len(added) == 0 && len(Str.trim(fallback_pkg)) > 0 {
+            let before = len(next.build_inputs)
+            next.build_inputs = push_unique(next.build_inputs, fallback_pkg)
+            if len(next.build_inputs) > before { added = push(added, fallback_pkg) }
+        }
+        if len(added) > 0 {
+            next.native_build_inputs = push_unique(next.native_build_inputs, "pkg-config")
+            return (next, "added buildInputs: " + Str.join(added, ", "))
+        }
+    }
+
+    if diag.kind == "missing_bin" {
+        var added: [str] = []
+        for p in diag.suggested_pkgs {
+            let before = len(next.native_build_inputs)
+            next.native_build_inputs = push_unique(next.native_build_inputs, p)
+            if len(next.native_build_inputs) > before { added = push(added, p) }
+        }
+        if len(added) == 0 && len(Str.trim(fallback_pkg)) > 0 {
+            let before = len(next.native_build_inputs)
+            next.native_build_inputs = push_unique(next.native_build_inputs, fallback_pkg)
+            if len(next.native_build_inputs) > before { added = push(added, fallback_pkg) }
+        }
+        if len(added) > 0 {
+            return (next, "added nativeBuildInputs: " + Str.join(added, ", "))
+        }
+    }
+
+    return (next, "")
+}

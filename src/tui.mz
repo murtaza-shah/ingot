@@ -5,7 +5,10 @@ import std.Math
 import std.Str
 import std.Term
 import src.cache as Cache
+import src.compose_ops as ComposeOps
 import src.core.catalog as Cat
+import src.core.compose as Comp
+import src.core.doctor as Doc
 import src.core.flake as Flake
 import src.nix_ops as NixOps
 import src.store as Store
@@ -113,8 +116,10 @@ fn draw_box(f_in: Term.Frame, x: i64, y: i64, w: i64, h: i64, title: str, active
 struct TuiState {
     dir: str,
     pane: i64,             // 0 = packages, 1 = snapshots/locks, 2 = right pane (search/detail)
-    right_mode: str,       // "search", "cache", "vet", "inspect"
+    right_mode: str,       // "search", "cache", "vet", "compose", "inspect"
     searching: bool,       // true when typing in search box
+    composing_input: bool, // true when URL compose modal is open
+    compose_url: str,
     query: str,
     search_us: i64,
     has_flake: bool,
@@ -128,6 +133,7 @@ struct TuiState {
     hit_sel: i64,
     cache_lines: [str],
     vet_lines: [str],
+    compose_lines: [str],
     status: str,
     status_kind: str,      // "muted", "ok", "warn", "err"
 }
@@ -255,11 +261,13 @@ fn render_tui(st: TuiState, cols: i64, rows: i64) -> Term.Frame {
         }
     }
 
-    // Pane 2: Right Contextual Pane (Search / Cache Radar / Update Vet)
+    // Pane 2: Right Contextual Pane (Search / Cache Radar / Update Vet / Compose)
     let r_title = if st.right_mode == "cache" {
         "[3] Pre-Flight Cache & Closure Radar"
     } else if st.right_mode == "vet" {
         "[3] Flake Update Vetting"
+    } else if st.right_mode == "compose" {
+        "[3] Dynamic Repo Composition"
     } else {
         "[3] Package Search (" + Conv.i64_to_str(st.search_us) + "us SIMD) — press /"
     }
@@ -288,6 +296,24 @@ fn render_tui(st: TuiState, cols: i64, rows: i64) -> Term.Frame {
             let sty = if Str.contains(ln, "updated") || Str.contains(ln, "->") {
                 st_warn()
             } else if Str.contains(ln, "unchanged") {
+                st_dim()
+            } else {
+                st_bg()
+            }
+            f = Term.put(f, rx, rr, clip(ln, rw), sty)
+            rr += 1
+        }
+    } else if st.right_mode == "compose" {
+        var rr = body_y + 1
+        for ln in st.compose_lines {
+            if rr >= body_y + body_h - 1 { break }
+            let sty = if Str.starts_with(ln, "  ✓") || Str.starts_with(ln, "OUT:") {
+                st_ok()
+            } else if Str.starts_with(ln, "  ↻") || Str.starts_with(ln, "  …") {
+                st_warn()
+            } else if Str.starts_with(ln, "  ✗") || Str.starts_with(ln, "ERR:") {
+                st_err()
+            } else if Str.starts_with(ln, "---") {
                 st_dim()
             } else {
                 st_bg()
@@ -343,12 +369,28 @@ fn render_tui(st: TuiState, cols: i64, rows: i64) -> Term.Frame {
 
     // Bottom keybinding bar (row h - 1)
     f = Term.fill(f, 0, h - 1, w, 1, " ", st_bar())
-    let keys = if st.searching {
+    let keys = if st.composing_input {
+        " Paste/type repo URL · Enter: compose & build · Ctrl+U: clear · Esc: cancel"
+    } else if st.searching {
         " Type to filter (<2ms SIMD) · Enter: finish search · Esc: cancel"
     } else {
-        " /:search  a:add  d:remove  i:init  c:cache-radar  u:vet-update  U:apply-update  r:rollback  s:sh2-sync  Tab:pane  q:quit"
+        " /:search  g:compose-url  a:add  d:remove  i:init  c:cache  u/U:update  r:rollback  s:sh2  Tab:pane  q:quit"
     }
     f = Term.put(f, 0, h - 1, clip(keys, w), st_bar())
+
+    // Centered Compose URL modal overlay when active
+    if st.composing_input {
+        let mw = Math.min_i64(Math.max_i64(w - 12, 44), 76)
+        let mh = 7
+        let mx = Math.max_i64((w - mw) / 2, 1)
+        let my = Math.max_i64((h - mh) / 2, 2)
+        f = Term.fill(f, mx, my, mw, mh, " ", st_bg())
+        f = draw_box(f, mx, my, mw, mh, "Compose Repo from URL", true)
+        f = Term.put(f, mx + 2, my + 1, clip("Paste GitHub/Git URL (or github:owner/repo):", mw - 4), st_muted())
+        let inp = "> " + st.compose_url + "█"
+        f = Term.put(f, mx + 2, my + 3, pad_right(inp, mw - 4), st_sel(true))
+        f = Term.put(f, mx + 2, my + 5, clip("[Enter] Compose & Build   [Ctrl+U] Clear   [Esc] Cancel", mw - 4), st_dim())
+    }
     return f
 }
 
@@ -372,6 +414,8 @@ pub fn run_tui!(project_dir: str) -> Result<bool, str> {
         pane: 2,
         right_mode: "search",
         searching: false,
+        composing_input: false,
+        compose_url: "",
         query: "",
         search_us: 0,
         has_flake: false,
@@ -385,7 +429,8 @@ pub fn run_tui!(project_dir: str) -> Result<bool, str> {
         hit_sel: 0,
         cache_lines: ["Press 'c' to run Pre-Flight Cache-Miss & Closure Radar."],
         vet_lines: ["Press 'u' to dry-run `nix flake update` and inspect input commit diffs.", "Press 'U' to apply the update (auto-snapshots flake.lock first)."],
-        status: "Ready. Press '/' to search binaries/headers/packages in <2ms, or 'c' for Cache Radar.",
+        compose_lines: ["Press 'g' to paste a GitHub/Git URL and dynamically compose it into a Nix closure."],
+        status: "Ready. Press '/' to search (<2ms), 'g' to compose a repo by URL, or 'c' for Cache Radar.",
         status_kind: "muted",
     })
 
@@ -415,6 +460,172 @@ pub fn run_tui!(project_dir: str) -> Result<bool, str> {
                     Term.Event.Key(ke) => {
                         if ke.mods.ctrl && ke.key == Term.Key.Char("c") {
                             break
+                        }
+                        if st.composing_input {
+                            if ke.mods.ctrl && ke.key == Term.Key.Char("u") {
+                                st.compose_url = ""
+                                continue
+                            }
+                            match ke.key {
+                                Term.Key.Esc => {
+                                    st.composing_input = false
+                                    st.status = "Compose cancelled."
+                                    st.status_kind = "muted"
+                                },
+                                Term.Key.Backspace => {
+                                    if len(st.compose_url) > 0 {
+                                        st.compose_url = Str.substr(st.compose_url, 0, len(st.compose_url) - 1)
+                                    }
+                                },
+                                Term.Key.Char(ch) => {
+                                    st.compose_url = st.compose_url + ch
+                                },
+                                Term.Key.Enter => {
+                                    let raw_u = Str.trim(st.compose_url)
+                                    st.composing_input = false
+                                    if len(raw_u) == 0 {
+                                        st.status = "Compose cancelled (empty URL)."
+                                        st.status_kind = "muted"
+                                        continue
+                                    }
+                                    st.pane = 2
+                                    st.right_mode = "compose"
+                                    match Comp.parse_repo_url(raw_u, "", "") {
+                                        Result.Err(e) => {
+                                            st.compose_lines = ["ERR: " + e]
+                                            st.status = "compose error: " + e
+                                            st.status_kind = "err"
+                                        },
+                                        Result.Ok(rref) => {
+                                            st.compose_lines = [
+                                                "Target:   " + rref.flake_url + "  (pkg: " + rref.pkg_name + ")",
+                                                "------------------------------------------------------------",
+                                                "  … [1/4] Prefetching source into /nix/store...",
+                                            ]
+                                            st.status = "Composing " + rref.pkg_name + " (step 1/4: prefetching)..."
+                                            st.status_kind = "muted"
+                                            prev = Term.present!(sess, prev, render_tui(st, sz.cols, sz.rows))?
+
+                                            match ComposeOps.prefetch_repo!(rref) {
+                                                Result.Err(e) => {
+                                                    st.compose_lines = push(st.compose_lines, "  ✗ Prefetch failed: " + e)
+                                                    st.status = "compose prefetch failed"
+                                                    st.status_kind = "err"
+                                                },
+                                                Result.Ok(pf) => {
+                                                    let short_rev = if len(pf.0) > 8 { Str.substr(pf.0, 0, 8) } else { pf.0 }
+                                                    st.compose_lines = [
+                                                        "Target:   " + rref.flake_url + "  (pkg: " + rref.pkg_name + ")",
+                                                        "------------------------------------------------------------",
+                                                        "  ✓ [1/4] Prefetched @ " + short_rev + " (" + Conv.i64_to_str(pf.3) + "ms)",
+                                                        "  … [2/4] Scanning manifests, C headers & pkg-config...",
+                                                    ]
+                                                    st.status = "Composing " + rref.pkg_name + " (step 2/4: scanning)..."
+                                                    prev = Term.present!(sess, prev, render_tui(st, sz.cols, sz.rows))?
+
+                                                    var rec = ComposeOps.scan_source_tree!(pf.2, rref, pf.0, pf.1)
+                                                    st.compose_lines = [
+                                                        "Target:   " + rref.flake_url + "  (pkg: " + rec.name + ")",
+                                                        "Strategy: " + rec.strategy + " (" + rec.builder_label + ")",
+                                                        "------------------------------------------------------------",
+                                                        "  ✓ [1/4] Prefetched @ " + short_rev + " (" + Conv.i64_to_str(pf.3) + "ms)",
+                                                        "  ✓ [2/4] Scanned: " + rec.strategy,
+                                                        "  … [3/4] Synthesizing derivation & wiring flake.nix...",
+                                                    ]
+                                                    st.status = "Composing " + rec.name + " (step 3/4: synthesizing)..."
+                                                    prev = Term.present!(sess, prev, render_tui(st, sz.cols, sz.rows))?
+
+                                                    match ComposeOps.write_and_wire!(st.dir, rec) {
+                                                        Result.Err(e) => {
+                                                            st.compose_lines = push(st.compose_lines, "  ✗ Synthesize failed: " + e)
+                                                            st.status = "compose wire failed: " + e
+                                                            st.status_kind = "err"
+                                                        },
+                                                        Result.Ok(rel_drv) => {
+                                                            var log: [str] = [
+                                                                "Target:   " + rref.flake_url + "  (pkg: " + rec.name + ")",
+                                                                "Strategy: " + rec.strategy + " (" + rec.builder_label + ")",
+                                                                "File:     " + (if len(rel_drv) > 0 { rel_drv } else { "flake.nix (passthrough)" }),
+                                                                "------------------------------------------------------------",
+                                                                "  ✓ [1/4] Prefetched @ " + short_rev + " (" + Conv.i64_to_str(pf.3) + "ms)",
+                                                                "  ✓ [2/4] Scanned: " + rec.strategy,
+                                                                "  ✓ [3/4] Wired into flake.nix (snapshot saved)",
+                                                            ]
+                                                            if rec.strategy == "java_gradle" {
+                                                                st.compose_lines = push(log, "  … Locking Gradle dependencies into nix/" + rec.name + "-deps.json...")
+                                                                st.status = "Composing " + rec.name + " (locking Gradle mitmCache deps)..."
+                                                                prev = Term.present!(sess, prev, render_tui(st, sz.cols, sz.rows))?
+                                                                match ComposeOps.update_gradle_mitm_cache!(st.dir, rec.name) {
+                                                                    Result.Ok(ur) => {
+                                                                        log = push(log, (if ur.0 { "  ✓ Gradle mitmCache: " } else { "  ✗ Gradle mitmCache: " }) + ur.1)
+                                                                    },
+                                                                    Result.Err(e) => {
+                                                                        log = push(log, "  ✗ Gradle mitmCache error: " + e)
+                                                                    },
+                                                                }
+                                                            }
+                                                            var attempt = 0
+                                                            var built = false
+                                                            while attempt < 4 {
+                                                                attempt += 1
+                                                                st.compose_lines = push(log, "  … [4/4] Building .#" + rec.name + " (attempt " + Conv.i64_to_str(attempt) + ")...")
+                                                                st.status = "Composing " + rec.name + " (building attempt " + Conv.i64_to_str(attempt) + "/4)..."
+                                                                st.status_kind = "muted"
+                                                                prev = Term.present!(sess, prev, render_tui(st, sz.cols, sz.rows))?
+
+                                                                match ComposeOps.build_once!(st.dir, rec.name) {
+                                                                    Result.Err(e) => {
+                                                                        log = push(log, "  ✗ Build exec error: " + e)
+                                                                        st.status = "build exec error: " + e
+                                                                        st.status_kind = "err"
+                                                                        break
+                                                                    },
+                                                                    Result.Ok(br) => {
+                                                                        if br.0 {
+                                                                            log = push(log, "  ✓ [4/4] Built .#" + rec.name + " (" + Conv.i64_to_str(br.3) + "ms)")
+                                                                            log = push(log, "OUT: " + br.1)
+                                                                            built = true
+                                                                            st.compose_lines = log
+                                                                            st = reload_state!(st)
+                                                                            st.status = "Composed '" + rec.name + "' -> " + br.1
+                                                                            st.status_kind = "ok"
+                                                                            break
+                                                                        }
+                                                                        let diag = Doc.diagnose_error(br.2)
+                                                                        log = push(log, "  ✗ Attempt " + Conv.i64_to_str(attempt) + ": " + diag.title)
+                                                                        if rec.strategy == "flake_passthrough" {
+                                                                            log = push(log, "ERR: " + diag.explanation)
+                                                                            break
+                                                                        }
+                                                                        let fb = ComposeOps.simd_fallback_pkg!(st.dir, diag)
+                                                                        let patched = Comp.patch_recipe_from_diagnosis(rec, diag, fb)
+                                                                        if len(patched.1) == 0 {
+                                                                            log = push(log, "ERR: " + diag.explanation)
+                                                                            if len(diag.fix_cmd) > 0 { log = push(log, "Fix: " + diag.fix_cmd) }
+                                                                            break
+                                                                        }
+                                                                        rec = patched.0
+                                                                        let _ = ComposeOps.rewrite_derivation!(st.dir, rec)
+                                                                        log = push(log, "  ↻ Healed: " + patched.1)
+                                                                    },
+                                                                }
+                                                            }
+                                                            if !built {
+                                                                st.compose_lines = log
+                                                                st = reload_state!(st)
+                                                                st.status = "Compose needs manual tweak in " + (if len(rel_drv) > 0 { rel_drv } else { "flake.nix" }) + " (press 'r' to rollback)"
+                                                                st.status_kind = "warn"
+                                                            }
+                                                        },
+                                                    }
+                                                },
+                                            }
+                                        },
+                                    }
+                                },
+                                _ => {},
+                            }
+                            continue
                         }
                         if st.searching {
                             match ke.key {
@@ -494,6 +705,10 @@ pub fn run_tui!(project_dir: str) -> Result<bool, str> {
                                     st.right_mode = "search"
                                     st.searching = true
                                     st.status = "Live SIMD search: type a binary (wasm-ld), header (sqlite3.h), or package name..."
+                                    st.status_kind = "muted"
+                                } else if ch == "g" {
+                                    st.composing_input = true
+                                    st.status = "Paste a GitHub/Git URL and press Enter to compose & build it into a Nix closure."
                                     st.status_kind = "muted"
                                 } else if ch == "j" {
                                     if st.pane == 0 && st.pkg_sel + 1 < len(st.flake_pkgs) { st.pkg_sel += 1 }

@@ -125,9 +125,15 @@ pub fn diagnose_error(stderr: str) -> Diagnosis {
         }
     }
 
-    // 4. Missing C header (`fatal error: sqlite3.h: No such file or directory`)
-    if Str.contains(stderr, "fatal error:") && Str.contains(stderr, "No such file or directory") {
-        let hdr = extract_between(stderr, "fatal error:", ": No such file")
+    // 4. Missing C header (GCC: `fatal error: sqlite3.h: No such file or directory`, Clang/macOS: `fatal error: 'ncurses.h' file not found`)
+    if Str.contains(stderr, "fatal error:") && (Str.contains(stderr, "No such file or directory") || Str.contains(stderr, "file not found")) {
+        var hdr = extract_between(stderr, "fatal error:", ": No such file")
+        if len(hdr) == 0 {
+            hdr = extract_between(stderr, "fatal error: '", "' file not found")
+        }
+        if len(hdr) == 0 {
+            hdr = extract_between(stderr, "fatal error: \"", "\" file not found")
+        }
         if len(hdr) > 0 {
             let pkg = find_pkg_for_needle(hdr)
             var pkgs: [str] = []
@@ -154,14 +160,46 @@ pub fn diagnose_error(stderr: str) -> Diagnosis {
         }
     }
 
-    // 5. Missing linker library (`cannot find -lfoo` or `libfoo.so: cannot open shared object`)
-    if Str.contains(stderr, "cannot find -l") {
-        let rest_idx = Str.find(stderr, "cannot find -l") + 14
-        let rest = Str.substr(stderr, rest_idx, len(stderr) - rest_idx)
-        let lines = Str.lines(rest)
-        let raw_lib = if len(lines) > 0 { Str.trim(lines[0]) } else { "" }
-        let sp = Str.find(raw_lib, ":")
-        let lib_name = if sp > 0 { Str.substr(raw_lib, 0, sp) } else { raw_lib }
+    // 4b. Missing pkg-config package (`No package 'ncursesw' found`)
+    if Str.contains(stderr, "No package '") && Str.contains(stderr, "' found") {
+        let pc = extract_between(stderr, "No package '", "' found")
+        if len(pc) > 0 {
+            var pkg = find_pkg_for_needle(pc + ".pc")
+            if len(pkg) == 0 {
+                pkg = find_pkg_for_needle(pc)
+            }
+            var pkgs: [str] = []
+            if len(pkg) > 0 {
+                pkgs = push(pkgs, pkg)
+                pkgs = push(pkgs, "pkg-config")
+            }
+            return Diagnosis {
+                kind: "missing_lib",
+                title: "Missing pkg-config Package (" + pc + ")",
+                explanation: "pkg-config could not locate '${pc}.pc' in buildInputs.",
+                fix_cmd: if len(pkg) > 0 { "wanix add " + pkg + " pkg-config" } else { "wanix find " + pc },
+                suggested_pkgs: pkgs,
+                old_hash: "",
+                new_hash: "",
+                untracked_path: "",
+                auto_fixable: len(pkg) > 0,
+            }
+        }
+    }
+
+    // 5. Missing linker library (`cannot find -lfoo`, macOS `ld: library 'foo' not found`, or `libfoo.so: cannot open shared object`)
+    if Str.contains(stderr, "cannot find -l") || (Str.contains(stderr, "library '") && Str.contains(stderr, "' not found")) {
+        var lib_name = ""
+        if Str.contains(stderr, "cannot find -l") {
+            let rest_idx = Str.find(stderr, "cannot find -l") + 14
+            let rest = Str.substr(stderr, rest_idx, len(stderr) - rest_idx)
+            let lines = Str.lines(rest)
+            let raw_lib = if len(lines) > 0 { Str.trim(lines[0]) } else { "" }
+            let sp = Str.find(raw_lib, ":")
+            lib_name = if sp > 0 { Str.substr(raw_lib, 0, sp) } else { raw_lib }
+        } else {
+            lib_name = extract_between(stderr, "library '", "' not found")
+        }
         let pkg = find_pkg_for_needle("-l" + lib_name)
         var pkgs: [str] = []
         if len(pkg) > 0 { pkgs = push(pkgs, pkg) }
@@ -196,29 +234,34 @@ pub fn diagnose_error(stderr: str) -> Diagnosis {
         }
     }
 
-    // 6. Missing CLI binary (`wasm-ld: command not found`)
-    if Str.contains(stderr, "command not found") {
+    // 6. Missing CLI binary (`wasm-ld: command not found` or `env: python3: No such file or directory`)
+    if Str.contains(stderr, "command not found") || (Str.contains(stderr, "env: ") && Str.contains(stderr, ": No such file or directory")) {
         for raw_line in Str.lines(stderr) {
-            if Str.contains(raw_line, "command not found") {
+            var bin = ""
+            if Str.contains(raw_line, ": command not found") {
                 let idx = Str.find(raw_line, ": command not found")
                 if idx > 0 {
                     let prefix = Str.substr(raw_line, 0, idx)
                     let parts = Str.split(prefix, ":")
-                    let bin = Str.trim(parts[len(parts) - 1])
-                    let pkg = find_pkg_for_needle(bin)
-                    var pkgs: [str] = []
-                    if len(pkg) > 0 { pkgs = push(pkgs, pkg) }
-                    return Diagnosis {
-                        kind: "missing_bin",
-                        title: "Missing Binary in DevShell (" + bin + ")",
-                        explanation: "Command '${bin}' is not on PATH inside the current Nix shell.",
-                        fix_cmd: if len(pkg) > 0 { "wanix add " + pkg } else { "wanix find " + bin },
-                        suggested_pkgs: pkgs,
-                        old_hash: "",
-                        new_hash: "",
-                        untracked_path: "",
-                        auto_fixable: len(pkg) > 0,
-                    }
+                    bin = Str.trim(parts[len(parts) - 1])
+                }
+            } else if Str.contains(raw_line, "env: ") && Str.contains(raw_line, ": No such file or directory") {
+                bin = extract_between(raw_line, "env: ", ": No such file or directory")
+            }
+            if len(bin) > 0 {
+                let pkg = find_pkg_for_needle(bin)
+                var pkgs: [str] = []
+                if len(pkg) > 0 { pkgs = push(pkgs, pkg) }
+                return Diagnosis {
+                    kind: "missing_bin",
+                    title: "Missing Binary in DevShell (" + bin + ")",
+                    explanation: "Command '${bin}' is not on PATH inside the current Nix shell.",
+                    fix_cmd: if len(pkg) > 0 { "wanix add " + pkg } else { "wanix find " + bin },
+                    suggested_pkgs: pkgs,
+                    old_hash: "",
+                    new_hash: "",
+                    untracked_path: "",
+                    auto_fixable: len(pkg) > 0,
                 }
             }
         }

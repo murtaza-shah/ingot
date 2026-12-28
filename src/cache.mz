@@ -7,6 +7,8 @@ import std.Math
 import std.Os
 import std.Str
 import std.Time
+import src.core.flake as Flake
+import src.nix_ops as NixOps
 import src.store as Store
 
 // Pre-Flight Cache-Miss & Closure-Bloat Radar!
@@ -66,8 +68,8 @@ fn parse_narinfo_sizes(body: str) -> (i64, i64) {
     return (file_sz, nar_sz)
 }
 
-// Query cache.nixos.org/<hash>.narinfo for a single store path.
-fn probe_narinfo!(path: str, offline: bool) -> DrvCacheItem {
+// Query configured HTTP(S) substituters (company cache + cache.nixos.org) for a single store path.
+fn probe_narinfo!(path: str, offline: bool, substituters: [str]) -> DrvCacheItem {
     let name = store_label_of(path)
     if Fs.exists!(path) {
         return DrvCacheItem {
@@ -97,37 +99,36 @@ fn probe_narinfo!(path: str, offline: bool) -> DrvCacheItem {
             nar_bytes: 0,
         }
     }
-    let url = "https://cache.nixos.org/" + h + ".narinfo"
-    let req = Http.request_new("GET", url) |> Http.req_timeout(4000)
-    match Http.send!(req) {
-        Result.Ok(res) => {
-            if res.status == 200 {
-                let sz = parse_narinfo_sizes(res.body)
-                return DrvCacheItem {
-                    name: name,
-                    store_path: path,
-                    status: "cached",
-                    download_bytes: sz.0,
-                    nar_bytes: sz.1,
+    for base in substituters {
+        if !Str.starts_with(base, "http://") && !Str.starts_with(base, "https://") {
+            continue
+        }
+        var b = Str.trim(base)
+        while Str.ends_with(b, "/") { b = Str.substr(b, 0, len(b) - 1) }
+        let url = b + "/" + h + ".narinfo"
+        let req = Http.request_new("GET", url) |> Http.req_timeout(4000)
+        match Http.send!(req) {
+            Result.Ok(res) => {
+                if res.status == 200 {
+                    let sz = parse_narinfo_sizes(res.body)
+                    return DrvCacheItem {
+                        name: name,
+                        store_path: path,
+                        status: "cached",
+                        download_bytes: sz.0,
+                        nar_bytes: sz.1,
+                    }
                 }
-            }
-            return DrvCacheItem {
-                name: name,
-                store_path: path,
-                status: "miss",
-                download_bytes: 0,
-                nar_bytes: 0,
-            }
-        },
-        Result.Err(_) => {
-            return DrvCacheItem {
-                name: name,
-                store_path: path,
-                status: "miss",
-                download_bytes: 0,
-                nar_bytes: 0,
-            }
-        },
+            },
+            Result.Err(_) => {},
+        }
+    }
+    return DrvCacheItem {
+        name: name,
+        store_path: path,
+        status: "miss",
+        download_bytes: 0,
+        nar_bytes: 0,
     }
 }
 
@@ -233,7 +234,17 @@ pub fn check_flake_cache!(project_dir: str, target_in: str, offline: bool) -> Re
     let paths = parse_drv_output_paths(drv_out.stdout)
     let n_total = len(paths)
 
-    // 2. Check local store + query cache.nixos.org concurrently in batches of 8 via `spawn`!
+    // 2. Gather configured extra-substituters from flake.nix + default cache.nixos.org
+    var subs: [str] = []
+    let fnix = NixOps.read_flake_nix!(project_dir)
+    if len(fnix) > 0 {
+        for s in Flake.parse_extra_substituters(fnix) {
+            subs = push(subs, s)
+        }
+    }
+    subs = push(subs, "https://cache.nixos.org")
+
+    // Check local store + query substituters concurrently in batches of 8 via `spawn`!
     let local_sizes = query_local_closure_sizes!(project_dir, paths)
     var items: [DrvCacheItem] = []
     let cap = Math.min_i64(n_total, 80)
@@ -244,7 +255,8 @@ pub fn check_flake_cache!(project_dir: str, target_in: str, offline: bool) -> Re
         while b < 8 && idx + b < cap {
             let p = paths[idx + b]
             let off = offline
-            tasks = push(tasks, spawn probe_narinfo!(p, off))
+            let sb = subs
+            tasks = push(tasks, spawn probe_narinfo!(p, off, sb))
             b += 1
         }
         for t in tasks {
@@ -323,4 +335,36 @@ pub fn check_flake_cache!(project_dir: str, target_in: str, offline: bool) -> Re
         misses: misses,
         largest: largest,
     })
+}
+
+// Configure a company binary cache (S3, GCS S3-interop, Artifactory HTTPS, Attic, Cachix) in flake.nix nixConfig.
+pub fn setup_cache!(project_dir: str, sub_url: str, pub_key: str) -> Result<str, str> {
+    let fpath = project_dir + "/flake.nix"
+    if !Fs.exists!(fpath) {
+        let _ = NixOps.init_flake!(project_dir, false)?
+    } else {
+        NixOps.snapshot_current!(project_dir, "before cache setup")
+    }
+    let cur = Fs.read_file!(fpath)?
+    let next = Flake.upsert_nix_config(cur, sub_url, pub_key)?
+    let _ = Fs.write_file!(fpath, next)?
+    return Result.Ok(fpath)
+}
+
+// Push a flake target closure (e.g. `.#nats-server` or `.#devShells.x86_64-linux.default`) to S3 / GCS / file:// cache.
+pub fn push_cache!(project_dir: str, dest_url: str, target_in: str, secret_key: str) -> Result<(str, i64), str> {
+    let t0 = Time.now_ms!()
+    let target = if len(Str.trim(target_in)) > 0 { Str.trim(target_in) } else { ".#" }
+    var dest = Str.trim(dest_url)
+    if len(Str.trim(secret_key)) > 0 && !Str.contains(dest, "secret-key=") {
+        let sep = if Str.contains(dest, "?") { "&" } else { "?" }
+        dest = dest + sep + "secret-key=" + Str.trim(secret_key)
+    }
+    let spec = Os.cmd("nix", ["copy", "--to", dest, target]) |> Os.with_cwd(project_dir)
+    let out = Os.exec_with!(spec)?
+    let elapsed = Time.now_ms!() - t0
+    if out.status != 0 {
+        return Result.Err("nix copy failed: " + out.stderr)
+    }
+    return Result.Ok(("pushed " + target + " -> " + dest_url, elapsed))
 }

@@ -5,6 +5,7 @@ import std.Math
 import std.Os
 import std.Str
 import src.cache as Cache
+import src.compose_ops as ComposeOps
 import src.core.doctor as Doc
 import src.nix_ops as NixOps
 import src.mcp as Mcp
@@ -22,6 +23,11 @@ fn print_help!() {
     Io.println!("  wanix teach <query> <attr>                   Teach local SIMD brain a custom alias")
     Io.println!("  wanix add <pkg...> [--dir D]                 Add packages to flake.nix (auto-snapshots)")
     Io.println!("  wanix remove <pkg...> [--dir D]              Remove packages from flake.nix (auto-snapshots)")
+    Io.println!("  wanix compose <url> [--subdir S] [--oci]     Compose & build any Git repo (or subdir/Helm/OCI image)")
+    Io.println!("  wanix oci <pkg> [--arch linux/amd64]         Wrap any composed pkg, JAR, or nixpkgs attr as OCI image")
+    Io.println!("  wanix cache setup <url> [pubkey]             Wire S3/GCS/Artifactory substituter into flake.nix")
+    Io.println!("  wanix cache push <dest> [target]             Sign & push Nix closure to S3/GCS/file binary cache")
+    Io.println!("  wanix provenance <target> [--format cyclonedx|slsa|json]  Export SBOM / SLSA provenance & Artifactory audit")
     Io.println!("  wanix check [target] [--offline] [--json]    Pre-flight cache.nixos.org miss & closure radar")
     Io.println!("  wanix doctor [--fix] [-- <cmd...>]           Diagnose Nix errors (or run & auto-fix command)")
     Io.println!("  wanix vet [--apply] [--dir D] [--json]       Preview/vet `nix flake update` lock diffs safely")
@@ -59,7 +65,22 @@ fn fmt_mb(bytes: i64) -> str {
 }
 
 fn is_known_cmd(c: str) -> bool {
-    return c == "init" || c == "scan" || c == "find" || c == "teach" || c == "add" || c == "remove" || c == "rm" || c == "check" || c == "doctor" || c == "vet" || c == "rollback" || c == "sh2-sync" || c == "index" || c == "stats" || c == "mcp" || c == "help" || c == "-h" || c == "--help"
+    return c == "init" || c == "scan" || c == "find" || c == "teach" || c == "add" || c == "remove" || c == "rm" || c == "compose" || c == "oci" || c == "cache" || c == "provenance" || c == "check" || c == "doctor" || c == "vet" || c == "rollback" || c == "sh2-sync" || c == "index" || c == "stats" || c == "mcp" || c == "help" || c == "-h" || c == "--help"
+}
+
+fn flag_vals(args: [str], flag: str) -> [str] {
+    var out: [str] = []
+    let n = len(args)
+    var i = 0
+    while i + 1 < n {
+        if args[i] == flag {
+            out = push(out, args[i + 1])
+            i += 2
+            continue
+        }
+        i += 1
+    }
+    return out
 }
 
 fn main!() {
@@ -121,7 +142,8 @@ fn main!() {
 
     if cmd == "init" {
         let force = has_flag(args, "--force")
-        match NixOps.init_flake!(dir, force) {
+        let np_url = flag_val(args, "--nixpkgs", "")
+        match NixOps.init_flake_with_nixpkgs!(dir, force, np_url) {
             Result.Ok(pair) => {
                 if want_json {
                     Io.println!(Mcp.encode_scan_json(pair.0))
@@ -222,6 +244,176 @@ fn main!() {
                     Os.exit!(1)
                 },
             }
+        }
+        return
+    }
+
+    if cmd == "compose" {
+        if len(args) < 3 || Str.starts_with(args[2], "--") {
+            Io.eprintln!("usage: wanix compose <url> [--ref R] [--name N] [--subdir S] [--oci] [--max-retries K] [--dry-run] [--dir D] [--json]")
+            Os.exit!(1)
+        }
+        let url = args[2]
+        let ref_s = flag_val(args, "--ref", "")
+        let nm_s = flag_val(args, "--name", "")
+        let sub_s = flag_val(args, "--subdir", "")
+        let want_oci = has_flag(args, "--oci")
+        let want_submods = has_flag(args, "--submodules")
+        let ret_s = flag_val(args, "--max-retries", "4")
+        let retries = if Str.is_i64(ret_s) { Str.parse_i64(ret_s) } else { 4 }
+        let dry_run = has_flag(args, "--dry-run")
+        match ComposeOps.compose_repo_full!(dir, url, ref_s, nm_s, sub_s, want_oci, want_submods, retries, dry_run) {
+            Result.Ok(res) => {
+                if want_json {
+                    Io.println!(Mcp.encode_compose_json(res))
+                } else {
+                    Io.println!("wanix compose ${res.name} [${res.strategy} — ${res.builder_label}]:")
+                    for st in res.steps {
+                        let mark = if st.ok { "✓" } else { "✗" }
+                        Io.println!("  ${mark} [${st.stage}] ${st.detail} (${st.ms}ms)")
+                    }
+                    if res.status == "ok" {
+                        Io.println!("  out:  ${res.out_path}")
+                        if len(res.oci_image_path) > 0 {
+                            Io.println!("  oci:  ${res.oci_image_path}")
+                        }
+                        if len(res.derivation_path) > 0 {
+                            Io.println!("  file: ${res.derivation_path}")
+                        }
+                        Io.println!("  next: `nix run .#${res.name}` or `nix develop`")
+                    } else if res.status == "dry_run" {
+                        Io.println!("")
+                        Io.println!(res.derivation_nix)
+                    } else {
+                        Io.println!("  status: ${res.status} (${res.last_diagnosis.title})")
+                        if len(res.last_diagnosis.explanation) > 0 {
+                            Io.println!("  why:    ${res.last_diagnosis.explanation}")
+                        }
+                        if len(res.last_diagnosis.fix_cmd) > 0 {
+                            Io.println!("  fix:    ${res.last_diagnosis.fix_cmd}")
+                        }
+                        if len(res.derivation_path) > 0 {
+                            Io.println!("  draft:  ${res.derivation_path} (edit & run `nix build .#${res.name}` or `wanix rollback`)")
+                        }
+                        Os.exit!(1)
+                    }
+                }
+            },
+            Result.Err(e) => {
+                Io.eprintln!("error: " + e)
+                Os.exit!(1)
+            },
+        }
+        return
+    }
+
+    if cmd == "oci" {
+        if len(args) < 3 || Str.starts_with(args[2], "--") {
+            Io.eprintln!("usage: wanix oci <pkg> [--arch linux/amd64|linux/arm64] [--entrypoint E] [--port P] [--env K=V] [--with pkg] [--dry-run] [--dir D] [--json]")
+            Os.exit!(1)
+        }
+        let pkg = args[2]
+        let arch = flag_val(args, "--arch", "")
+        let ep = flag_val(args, "--entrypoint", "")
+        let ports = flag_vals(args, "--port")
+        let envs = flag_vals(args, "--env")
+        let withs = flag_vals(args, "--with")
+        let dry_run = has_flag(args, "--dry-run")
+        match ComposeOps.compose_oci!(dir, pkg, arch, ep, ports, envs, withs, dry_run) {
+            Result.Ok(res) => {
+                if want_json {
+                    Io.println!(Mcp.encode_oci_json(res))
+                } else {
+                    Io.println!("wanix oci ${res.pkg_name} -> ${res.image_attr} [${res.status}]:")
+                    Io.println!("  file:       ${res.file_path}")
+                    Io.println!("  target:     ${res.build_target}")
+                    Io.println!("  entrypoint: ${res.entrypoint}")
+                    if len(res.out_path) > 0 {
+                        Io.println!("  oci:        ${res.out_path} (${res.elapsed_ms}ms)")
+                    } else if res.status == "dry_run" {
+                        Io.println!("")
+                        Io.println!(res.image_nix)
+                    } else {
+                        Io.println!("  note:       ${res.note}")
+                    }
+                }
+            },
+            Result.Err(e) => {
+                Io.eprintln!("error: " + e)
+                Os.exit!(1)
+            },
+        }
+        return
+    }
+
+    if cmd == "cache" {
+        if len(args) < 3 {
+            Io.eprintln!("usage: wanix cache setup <url> [pubkey] [--dir D] | wanix cache push <dest> [target] [--secret-key path] [--dir D]")
+            Os.exit!(1)
+        }
+        let sub = args[2]
+        if sub == "setup" {
+            if len(args) < 4 {
+                Io.eprintln!("usage: wanix cache setup <substituter-url> [public-key] [--dir D]")
+                Os.exit!(1)
+            }
+            let url = args[3]
+            let pk = if len(args) >= 5 && !Str.starts_with(args[4], "--") { args[4] } else { "" }
+            match Cache.setup_cache!(dir, url, pk) {
+                Result.Ok(fp) => Io.println!("Configured binary cache '${url}' in ${fp} (snapshot saved)"),
+                Result.Err(e) => { Io.eprintln!("error: " + e); Os.exit!(1) },
+            }
+            return
+        }
+        if sub == "push" {
+            if len(args) < 4 {
+                Io.eprintln!("usage: wanix cache push <dest-url> [target] [--secret-key path] [--dir D]")
+                Os.exit!(1)
+            }
+            let dest = args[3]
+            let tgt = if len(args) >= 5 && !Str.starts_with(args[4], "--") { args[4] } else { ".#" }
+            let skey = flag_val(args, "--secret-key", "")
+            match Cache.push_cache!(dir, dest, tgt, skey) {
+                Result.Ok(pair) => Io.println!("✓ ${pair.0} (${pair.1}ms)"),
+                Result.Err(e) => { Io.eprintln!("error: " + e); Os.exit!(1) },
+            }
+            return
+        }
+        Io.eprintln!("unknown cache subcommand: " + sub + " (use `setup` or `push`)")
+        Os.exit!(1)
+    }
+
+    if cmd == "provenance" {
+        let tgt = if len(args) >= 3 && !Str.starts_with(args[2], "--") { args[2] } else { ".#" }
+        let fmt = Str.lower(Str.trim(flag_val(args, "--format", "")))
+        match ComposeOps.generate_provenance!(dir, tgt) {
+            Result.Ok(rep) => {
+                if fmt == "cyclonedx" || fmt == "cdx" {
+                    Io.println!(Mcp.encode_cyclonedx_json(rep))
+                } else if fmt == "slsa" || fmt == "in-toto" {
+                    Io.println!(Mcp.encode_slsa_json(rep))
+                } else if want_json || fmt == "json" {
+                    Io.println!(Mcp.encode_provenance_json(rep))
+                } else {
+                    Io.println!("Provenance / SBOM for ${rep.target}:")
+                    if len(rep.source_line) > 0 { Io.println!("  source:      ${rep.source_line}") }
+                    if len(rep.derivation_file) > 0 { Io.println!("  recipe:      ${rep.derivation_file}") }
+                    if len(rep.substituters) > 0 {
+                        let cs = Str.join(rep.substituters, ", ")
+                        Io.println!("  caches:      ${cs}")
+                    }
+                    if len(rep.registries.goproxy) > 0 { Io.println!("  reg.goproxy: ${rep.registries.goproxy}") }
+                    if len(rep.registries.maven) > 0 { Io.println!("  reg.maven:   ${rep.registries.maven}") }
+                    if len(rep.registries.npm) > 0 { Io.println!("  reg.npm:     ${rep.registries.npm}") }
+                    if len(rep.registries.pypi) > 0 { Io.println!("  reg.pypi:    ${rep.registries.pypi}") }
+                    if rep.locked_gradle_deps > 0 { Io.println!("  gradle deps: ${rep.locked_gradle_deps} SHA-256 locked artifacts") }
+                    Io.println!("  closure:     ${rep.total_paths} store paths (${fmt_mb(rep.total_bytes)})")
+                }
+            },
+            Result.Err(e) => {
+                Io.eprintln!("error: " + e)
+                Os.exit!(1)
+            },
         }
         return
     }

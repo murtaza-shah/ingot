@@ -6,6 +6,12 @@ import std.Str
 // Zero lock-in: generates completely standard Nix flakes that work with plain `nix develop`!
 pub const START_MARKER: str = "# wanix:packages:start"
 pub const END_MARKER: str = "# wanix:packages:end"
+pub const INPUTS_START: str = "# wanix:inputs:start"
+pub const INPUTS_END: str = "# wanix:inputs:end"
+pub const COMPOSED_START: str = "# wanix:composed:start"
+pub const COMPOSED_END: str = "# wanix:composed:end"
+pub const NIXCONFIG_START: str = "# wanix:nixconfig:start"
+pub const NIXCONFIG_END: str = "# wanix:nixconfig:end"
 
 pub struct ScanResult {
     detected_stacks: [str],
@@ -157,6 +163,15 @@ pub fn scan_repo_files(files: [str], c_headers: [str]) -> ScanResult {
 
 // Generate a clean, zero-lock-in, multi-system flake.nix (Linux + macOS x86_64/aarch64).
 pub fn generate_flake_nix(project_name: str, pkgs: [str]) -> str {
+    return generate_flake_nix_with_nixpkgs(project_name, pkgs, "")
+}
+
+pub fn generate_flake_nix_with_nixpkgs(project_name: str, pkgs: [str], nixpkgs_url_in: str) -> str {
+    let np_url = if len(Str.trim(nixpkgs_url_in)) > 0 {
+        Str.trim(nixpkgs_url_in)
+    } else {
+        "github:NixOS/nixpkgs/nixos-unstable"
+    }
     var pkg_lines: [str] = []
     for p in pkgs {
         let t = Str.trim(p)
@@ -172,13 +187,19 @@ pub fn generate_flake_nix(project_name: str, pkgs: [str]) -> str {
     return "{\n" +
         "  description = \"${project_name} dev environment (managed cleanly by wanix; standard Nix flake)\";\n\n" +
         "  inputs = {\n" +
-        "    nixpkgs.url = \"github:NixOS/nixpkgs/nixos-unstable\";\n" +
+        "    nixpkgs.url = \"${np_url}\";\n" +
+        "    ${INPUTS_START}\n" +
+        "    ${INPUTS_END}\n" +
         "  };\n\n" +
-        "  outputs = { self, nixpkgs }:\n" +
+        "  outputs = inputs@{ self, nixpkgs, ... }:\n" +
         "    let\n" +
         "      systems = [ \"x86_64-linux\" \"aarch64-linux\" \"aarch64-darwin\" \"x86_64-darwin\" ];\n" +
-        "      forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f (import nixpkgs { inherit system; }));\n" +
+        "      forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.$" + "{system});\n" +
         "    in {\n" +
+        "      packages = forAllSystems (pkgs: {\n" +
+        "        ${COMPOSED_START}\n" +
+        "        ${COMPOSED_END}\n" +
+        "      });\n\n" +
         "      devShells = forAllSystems (pkgs: {\n" +
         "        default = pkgs.mkShell {\n" +
         "          packages = with pkgs; [\n" +
@@ -190,6 +211,200 @@ pub fn generate_flake_nix(project_name: str, pkgs: [str]) -> str {
         "      });\n" +
         "    };\n" +
         "}\n"
+}
+
+fn upsert_marked_line(src: str, start_m: str, end_m: str, key_prefix: str, full_line: str, indent: str) -> Result<str, str> {
+    let s_idx = Str.find(src, start_m)
+    let e_idx = Str.find(src, end_m)
+    if s_idx < 0 || e_idx <= s_idx {
+        return Result.Err("missing marker: " + start_m)
+    }
+    let prefix = Str.substr(src, 0, s_idx + len(start_m))
+    let mid_raw = Str.substr(src, s_idx + len(start_m), e_idx - (s_idx + len(start_m)))
+    let suffix = Str.substr(src, e_idx, len(src) - e_idx)
+
+    var lines: [str] = []
+    var replaced = false
+    for raw in Str.lines(mid_raw) {
+        let t = Str.trim(raw)
+        if len(t) == 0 { continue }
+        if Str.starts_with(t, key_prefix) {
+            lines = push(lines, indent + full_line)
+            replaced = true
+        } else {
+            lines = push(lines, indent + t)
+        }
+    }
+    if !replaced {
+        lines = push(lines, indent + full_line)
+    }
+    let mid = "\n" + Str.join(lines, "\n") + "\n" + indent
+    return Result.Ok(prefix + mid + suffix)
+}
+
+// Wire a dynamically composed package (either `./nix/<name>.nix` or a flake passthrough input)
+// into `flake.nix`'s `packages` and `devShells.default.packages`.
+pub fn upsert_composed_package(nix_src: str, pkg_name: str, rhs_expr: str, input_name: str, input_url: str) -> Result<str, str> {
+    return upsert_composed_package_opts(nix_src, pkg_name, rhs_expr, input_name, input_url, false, true)
+}
+
+pub fn upsert_composed_package_ext(
+    nix_src: str,
+    pkg_name: str,
+    rhs_expr: str,
+    input_name: str,
+    input_url: str,
+    non_flake_input: bool
+) -> Result<str, str> {
+    return upsert_composed_package_opts(nix_src, pkg_name, rhs_expr, input_name, input_url, non_flake_input, true)
+}
+
+pub fn upsert_composed_package_opts(
+    nix_src: str,
+    pkg_name: str,
+    rhs_expr: str,
+    input_name: str,
+    input_url: str,
+    non_flake_input: bool,
+    add_to_devshell: bool
+) -> Result<str, str> {
+    var src = nix_src
+
+    // Upgrade older wanix flake.nix files seamlessly if they lack inputs/composed markers.
+    if Str.contains(src, "outputs = { self, nixpkgs }:") {
+        src = Str.replace(src, "outputs = { self, nixpkgs }:", "outputs = inputs@{ self, nixpkgs, ... }:")
+    }
+    if !Str.contains(src, INPUTS_START) && Str.contains(src, "nixpkgs.url =") {
+        let idx = Str.find(src, "nixpkgs.url =")
+        let rest = Str.substr(src, idx, len(src) - idx)
+        let nl = Str.find(rest, "\n")
+        if nl >= 0 {
+            let cut = idx + nl + 1
+            src = Str.substr(src, 0, cut) + "    " + INPUTS_START + "\n    " + INPUTS_END + "\n" + Str.substr(src, cut, len(src) - cut)
+        }
+    }
+    if !Str.contains(src, COMPOSED_START) && Str.contains(src, "devShells =") {
+        let idx = Str.find(src, "devShells =")
+        let block = "packages = forAllSystems (pkgs: {\n        " + COMPOSED_START + "\n        " + COMPOSED_END + "\n      });\n\n      "
+        src = Str.substr(src, 0, idx) + block + Str.substr(src, idx, len(src) - idx)
+    }
+
+    if len(input_name) > 0 && len(input_url) > 0 {
+        if non_flake_input {
+            let line = input_name + " = { url = \"" + input_url + "\"; flake = false; };"
+            src = upsert_marked_line(src, INPUTS_START, INPUTS_END, input_name + " =", line, "    ")?
+        } else {
+            let line = input_name + ".url = \"" + input_url + "\";"
+            src = upsert_marked_line(src, INPUTS_START, INPUTS_END, input_name + ".url", line, "    ")?
+        }
+    }
+
+    let pkg_line = pkg_name + " = " + rhs_expr + ";"
+    src = upsert_marked_line(src, COMPOSED_START, COMPOSED_END, pkg_name + " =", pkg_line, "        ")?
+
+    if !add_to_devshell {
+        return Result.Ok(src)
+    }
+    let dev_ref = "self.packages.$" + "{pkgs.stdenv.hostPlatform.system}." + pkg_name
+    let added = add_flake_packages(src, [dev_ref])?
+    return Result.Ok(added.0)
+}
+
+// Parse HTTP(S) substituter URLs from flake.nix `extra-substituters = [ ... ];`
+pub fn parse_extra_substituters(nix_src: str) -> [str] {
+    var out: [str] = []
+    let idx = Str.find(nix_src, "extra-substituters")
+    if idx < 0 { return out }
+    let rest = Str.substr(nix_src, idx, len(nix_src) - idx)
+    let lb = Str.find(rest, "[")
+    let rb = Str.find(rest, "]")
+    if lb < 0 || rb <= lb { return out }
+    let inner = Str.substr(rest, lb + 1, rb - lb - 1)
+    for tok in Str.split(inner, "\"") {
+        let t = Str.trim(tok)
+        if Str.starts_with(t, "https://") || Str.starts_with(t, "http://") || Str.starts_with(t, "s3://") {
+            out = push_unique(out, t)
+        }
+    }
+    return out
+}
+
+// Parse trusted public keys from flake.nix `extra-trusted-public-keys = [ ... ];`
+fn parse_extra_pubkeys(nix_src: str) -> [str] {
+    var out: [str] = []
+    let idx = Str.find(nix_src, "extra-trusted-public-keys")
+    if idx < 0 { return out }
+    let rest = Str.substr(nix_src, idx, len(nix_src) - idx)
+    let lb = Str.find(rest, "[")
+    let rb = Str.find(rest, "]")
+    if lb < 0 || rb <= lb { return out }
+    let inner = Str.substr(rest, lb + 1, rb - lb - 1)
+    for tok in Str.split(inner, "\"") {
+        let t = Str.trim(tok)
+        if Str.contains(t, ":") && len(t) > 12 {
+            out = push_unique(out, t)
+        }
+    }
+    return out
+}
+
+fn quote_nix_list(items: [str]) -> str {
+    var q: [str] = []
+    for x in items {
+        q = push(q, "\"" + x + "\"")
+    }
+    return "[ " + Str.join(q, " ") + " ]"
+}
+
+// Wire or update `nixConfig = { extra-substituters = ...; extra-trusted-public-keys = ...; };` in flake.nix.
+pub fn upsert_nix_config(nix_src: str, sub_url: str, pub_key: str) -> Result<str, str> {
+    var subs = parse_extra_substituters(nix_src)
+    var keys = parse_extra_pubkeys(nix_src)
+    let u = Str.trim(sub_url)
+    let k = Str.trim(pub_key)
+    if len(u) == 0 {
+        return Result.Err("substituter URL cannot be empty")
+    }
+    subs = push_unique(subs, u)
+    if len(k) > 0 {
+        keys = push_unique(keys, k)
+    }
+
+    var block_lines: [str] = [
+        "  " + NIXCONFIG_START,
+        "  nixConfig = {",
+        "    extra-substituters = " + quote_nix_list(subs) + ";",
+    ]
+    if len(keys) > 0 {
+        block_lines = push(block_lines, "    extra-trusted-public-keys = " + quote_nix_list(keys) + ";")
+    }
+    block_lines = push(block_lines, "  };")
+    block_lines = push(block_lines, "  " + NIXCONFIG_END)
+    let block = Str.join(block_lines, "\n")
+
+    let s_idx = Str.find(nix_src, NIXCONFIG_START)
+    let e_idx = Str.find(nix_src, NIXCONFIG_END)
+    if s_idx >= 0 && e_idx > s_idx {
+        // Replace existing wanix nixConfig block (trim leading spaces before start marker)
+        var cut_s = s_idx
+        while cut_s > 0 && Str.substr(nix_src, cut_s - 1, 1) == " " {
+            cut_s -= 1
+        }
+        let prefix = Str.substr(nix_src, 0, cut_s)
+        let suffix = Str.substr(nix_src, e_idx + len(NIXCONFIG_END), len(nix_src) - (e_idx + len(NIXCONFIG_END)))
+        return Result.Ok(prefix + block + suffix)
+    }
+
+    // Insert right before `inputs = {`
+    let in_idx = Str.find(nix_src, "inputs = {")
+    if in_idx < 0 {
+        return Result.Err("flake.nix missing `inputs = {` section")
+    }
+    var cut_in = in_idx
+    while cut_in > 0 && Str.substr(nix_src, cut_in - 1, 1) == " " {
+        cut_in -= 1
+    }
+    return Result.Ok(Str.substr(nix_src, 0, cut_in) + block + "\n\n" + Str.substr(nix_src, cut_in, len(nix_src) - cut_in))
 }
 
 // Parse package attrs from either a wanix-marked flake.nix OR any hand-written flake.nix!

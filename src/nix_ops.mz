@@ -144,6 +144,10 @@ pub fn snapshot_current!(project_dir: str, label: str) {
 
 // Auto-generate a clean, standard multi-system flake.nix from repo detection.
 pub fn init_flake!(project_dir: str, force: bool) -> Result<(Flake.ScanResult, str), str> {
+    return init_flake_with_nixpkgs!(project_dir, force, "")
+}
+
+pub fn init_flake_with_nixpkgs!(project_dir: str, force: bool, nixpkgs_url: str) -> Result<(Flake.ScanResult, str), str> {
     let fpath = project_dir + "/flake.nix"
     if Fs.exists!(fpath) && !force {
         return Result.Err("flake.nix already exists (pass --force to overwrite)")
@@ -153,7 +157,7 @@ pub fn init_flake!(project_dir: str, force: bool) -> Result<(Flake.ScanResult, s
     }
     let scan = scan_repo!(project_dir)
     let name = dir_basename(project_dir)
-    let nix_src = Flake.generate_flake_nix(name, scan.recommended_pkgs)
+    let nix_src = Flake.generate_flake_nix_with_nixpkgs(name, scan.recommended_pkgs, nixpkgs_url)
     let _ = Fs.write_file!(fpath, nix_src)?
     snapshot_current!(project_dir, "init (" + Conv.i64_to_str(len(scan.recommended_pkgs)) + " pkgs)")
     return Result.Ok((scan, fpath))

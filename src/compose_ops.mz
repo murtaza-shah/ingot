@@ -1,0 +1,1029 @@
+import std.Conv
+import std.Fs
+import std.Json
+import std.Os
+import std.Str
+import std.Time
+import src.core.compose as Comp
+import src.core.doctor as Doc
+import src.core.flake as Flake
+import src.nix_ops as NixOps
+import src.store as Store
+
+// Impure Dynamic Composition Orchestrator:
+// Prefetch source -> Deep scan -> Synthesize ./nix/<name>.nix -> Wire flake.nix -> Build/Diagnose/Heal loop.
+
+pub struct ComposeStep {
+    stage: str,
+    ok: bool,
+    ms: i64,
+    detail: str,
+}
+
+pub struct ComposeResult {
+    status: str,           // "ok", "dry_run", "needs_manual_fix", "error"
+    name: str,
+    subdir: str,
+    strategy: str,
+    builder_label: str,
+    flake_url: str,
+    rev: str,
+    derivation_path: str,  // relative path e.g. "nix/fzf.nix" or "" for passthrough
+    derivation_nix: str,
+    out_path: str,
+    oci_image_path: str,   // /nix/store/...-<name>.tar.gz when --oci is enabled
+    attempts: i64,
+    heals: [str],
+    steps: [ComposeStep],
+    last_diagnosis: Doc.Diagnosis,
+    stderr_tail: str,
+}
+
+pub struct ProvenanceItem {
+    store_path: str,
+    nar_hash: str,
+    nar_size: i64,
+}
+
+pub struct ProvenanceReport {
+    target: str,
+    pkg_name: str,
+    source_line: str,
+    derivation_file: str,
+    registries: Comp.RegistryConfig,
+    substituters: [str],
+    locked_gradle_deps: i64,
+    total_paths: i64,
+    total_bytes: i64,
+    closure: [ProvenanceItem],
+}
+
+pub fn load_project_registries!(project_dir: str) -> Comp.RegistryConfig {
+    match Fs.read_file!(project_dir + "/wanix.toml") {
+        Result.Ok(txt) => return Comp.parse_wanix_toml_registries(txt),
+        Result.Err(_) => return Comp.empty_registries(),
+    }
+}
+
+// Generate an auditable Security & Compliance Provenance / SBOM report for a flake target.
+// Surfaces corporate Artifactory registry config, binary cache substituters, recipe source,
+// and every transitive /nix/store path + narHash + narSize in the realized closure.
+pub fn generate_provenance!(project_dir: str, target_in: str) -> Result<ProvenanceReport, str> {
+    let target = if len(Str.trim(target_in)) > 0 { Str.trim(target_in) } else { ".#" }
+    var pkg_name = target
+    let hash_idx = Str.find(pkg_name, "#")
+    if hash_idx >= 0 {
+        pkg_name = Str.substr(pkg_name, hash_idx + 1, len(pkg_name) - hash_idx - 1)
+    }
+    let dot_parts = Str.split(pkg_name, ".")
+    if len(dot_parts) > 0 {
+        pkg_name = dot_parts[len(dot_parts) - 1]
+    }
+
+    let regs = load_project_registries!(project_dir)
+    let fnix = NixOps.read_flake_nix!(project_dir)
+    let subs = if len(fnix) > 0 { Flake.parse_extra_substituters(fnix) } else { [] }
+
+    // Inspect ./nix/<pkg_name>.nix (or base pkg if <pkg>-image) for source metadata
+    var drv_file = ""
+    var src_line = ""
+    var base_name = pkg_name
+    if Str.ends_with(base_name, "-image") && len(base_name) > 6 {
+        base_name = Str.substr(base_name, 0, len(base_name) - 6)
+    }
+    let cand_nix = project_dir + "/nix/" + base_name + ".nix"
+    if Fs.exists!(cand_nix) {
+        drv_file = "nix/" + base_name + ".nix"
+        match Fs.read_file!(cand_nix) {
+            Result.Ok(txt) => {
+                for ln in Str.lines(txt) {
+                    if Str.starts_with(ln, "# Source:") {
+                        src_line = Str.trim(Str.substr(ln, 9, len(ln) - 9))
+                        break
+                    }
+                }
+            },
+            Result.Err(_) => {},
+        }
+    }
+
+    // Count locked Gradle deps in ./nix/<base_name>-deps.json if present
+    var gradle_cnt = 0
+    let deps_json = project_dir + "/nix/" + base_name + "-deps.json"
+    if Fs.exists!(deps_json) {
+        match Fs.read_file!(deps_json) {
+            Result.Ok(txt) => {
+                for ln in Str.lines(txt) {
+                    if Str.contains(ln, "\"hash\"") { gradle_cnt += 1 }
+                }
+            },
+            Result.Err(_) => {},
+        }
+    }
+
+    // Query full realized closure via `nix path-info -r --json <target>`
+    let spec = Os.cmd("nix", ["path-info", "-r", "--json", target]) |> Os.with_cwd(project_dir)
+    let out = Os.exec_with!(spec)?
+    if out.status != 0 {
+        return Result.Err("nix path-info failed (build target first with `nix build " + target + "`): " + tail_lines(out.stderr, 8))
+    }
+
+    var items: [ProvenanceItem] = []
+    var total_bytes = 0
+    match Json.parse(out.stdout) {
+        Result.Ok(root) => {
+            if Json.kind(root) == "object" {
+                for k in Json.keys(root) {
+                    let v = Json.get(root, k)
+                    let nh = Json.as_str(Json.get(v, "narHash"))
+                    let ns = Json.as_i64(Json.get(v, "narSize"))
+                    total_bytes += ns
+                    items = push(items, ProvenanceItem { store_path: k, nar_hash: nh, nar_size: ns })
+                }
+            } else if Json.kind(root) == "array" {
+                for i in Json.len(root) {
+                    let v = Json.index(root, i)
+                    let sp = Json.as_str(Json.get(v, "path"))
+                    let nh = Json.as_str(Json.get(v, "narHash"))
+                    let ns = Json.as_i64(Json.get(v, "narSize"))
+                    total_bytes += ns
+                    items = push(items, ProvenanceItem { store_path: sp, nar_hash: nh, nar_size: ns })
+                }
+            }
+        },
+        Result.Err(e) => return Result.Err("failed to parse path-info JSON: " + e),
+    }
+
+    return Result.Ok(ProvenanceReport {
+        target: target,
+        pkg_name: pkg_name,
+        source_line: src_line,
+        derivation_file: drv_file,
+        registries: regs,
+        substituters: subs,
+        locked_gradle_deps: gradle_cnt,
+        total_paths: len(items),
+        total_bytes: total_bytes,
+        closure: items,
+    })
+}
+
+pub fn empty_diag() -> Doc.Diagnosis {
+    return Doc.Diagnosis {
+        kind: "ok",
+        title: "",
+        explanation: "",
+        fix_cmd: "",
+        suggested_pkgs: [],
+        old_hash: "",
+        new_hash: "",
+        untracked_path: "",
+        auto_fixable: false,
+    }
+}
+
+pub fn tail_lines(s: str, max_lines: i64) -> str {
+    let all = Str.lines(s)
+    let n = len(all)
+    if n <= max_lines {
+        return Str.trim(s)
+    }
+    var out: [str] = []
+    var i = n - max_lines
+    while i < n {
+        out = push(out, all[i])
+        i += 1
+    }
+    return Str.trim(Str.join(out, "\n"))
+}
+
+// Stage 1: Prefetch repository source into /nix/store using `nix flake prefetch --json`.
+// Returns (rev, nar_hash, store_path, elapsed_ms).
+pub fn prefetch_repo!(rref: Comp.RepoRef) -> Result<(str, str, str, i64), str> {
+    let t0 = Time.now_ms!()
+    let spec = Os.cmd("nix", ["flake", "prefetch", "--json", rref.flake_url])
+    let out = Os.exec_with!(spec)?
+    let elapsed = Time.now_ms!() - t0
+    if out.status != 0 {
+        return Result.Err("nix flake prefetch failed: " + tail_lines(out.stderr, 6))
+    }
+    let raw = Str.trim(out.stdout)
+    let brace = Str.find(raw, "{")
+    let json_txt = if brace >= 0 { Str.substr(raw, brace, len(raw) - brace) } else { raw }
+    let doc = match Json.parse(json_txt) {
+        Result.Ok(v) => v,
+        Result.Err(e) => return Result.Err("failed to parse prefetch JSON: " + e),
+    }
+    let store_path = Json.as_str(Json.get(doc, "storePath"))
+    var nar_hash = Json.as_str(Json.get(doc, "hash"))
+    let locked = Json.get(doc, "locked")
+    var rev = ""
+    if Json.kind(locked) == "object" {
+        rev = Json.as_str(Json.get(locked, "rev"))
+        if len(nar_hash) == 0 {
+            nar_hash = Json.as_str(Json.get(locked, "narHash"))
+        }
+    }
+    if len(store_path) == 0 {
+        return Result.Err("nix flake prefetch returned empty storePath")
+    }
+    return Result.Ok((rev, nar_hash, store_path, elapsed))
+}
+
+fn collect_headers_from_file!(path: str, max_lines: i64, acc: [str]) -> [str] {
+    var out = acc
+    match Fs.read_file!(path) {
+        Result.Ok(txt) => {
+            var ln = 0
+            for line in Str.lines(txt) {
+                if Str.contains(line, "#include") {
+                    out = push(out, line)
+                }
+                ln += 1
+                if max_lines > 0 && ln >= max_lines { break }
+            }
+        },
+        Result.Err(_) => {},
+    }
+    return out
+}
+
+fn collect_pc_tokens_from_file!(path: str, acc: [str]) -> [str] {
+    var out = acc
+    match Fs.read_file!(path) {
+        Result.Ok(txt) => {
+            for line in Str.lines(txt) {
+                let lo = Str.lower(line)
+                if Str.contains(lo, "pkg-config") || Str.contains(lo, "pkg_check_modules") || Str.contains(lo, "find_package") || Str.contains(lo, "-lncurses") || Str.contains(lo, "-lreadline") || Str.contains(lo, "-lpcre2") || Str.contains(lo, "-lsqlite3") || Str.contains(lo, "-lssl") || Str.contains(lo, "-lcurl") || Str.contains(lo, "-lz") {
+                    out = push(out, line)
+                }
+            }
+        },
+        Result.Err(_) => {},
+    }
+    return out
+}
+
+// Stage 2: Deep scan prefetched /nix/store/...-source directory (or a subdirectory inside it).
+pub fn scan_source_tree!(store_path: str, rref: Comp.RepoRef, rev: str, nar_hash: str) -> Comp.ComposeRecipe {
+    return scan_source_tree_in!(store_path, "", rref, rev, nar_hash)
+}
+
+pub fn scan_source_tree_in!(store_path: str, subdir_raw: str, rref: Comp.RepoRef, rev: str, nar_hash: str) -> Comp.ComposeRecipe {
+    let subdir = Comp.clean_subdir(subdir_raw)
+    let scan_root = if len(subdir) > 0 { store_path + "/" + subdir } else { store_path }
+    var files: [str] = []
+    var headers: [str] = []
+    var pc_tokens: [str] = []
+
+    match Fs.read_dir!(scan_root) {
+        Result.Ok(entries) => {
+            for e in entries {
+                files = push(files, e)
+                let fp = scan_root + "/" + e
+                if Str.ends_with(e, ".c") || Str.ends_with(e, ".h") {
+                    headers = collect_headers_from_file!(fp, 80, headers)
+                } else if e == "Makefile" || e == "GNUmakefile" || e == "CMakeLists.txt" {
+                    pc_tokens = collect_pc_tokens_from_file!(fp, pc_tokens)
+                } else if e == "go.mod" {
+                    match Fs.read_file!(fp) {
+                        Result.Ok(txt) => {
+                            if Str.contains(txt, "replace") && Str.contains(txt, "../") {
+                                pc_tokens = push(pc_tokens, "go:rel_replace")
+                            }
+                        },
+                        Result.Err(_) => {},
+                    }
+                } else if e == "build.gradle" || e == "build.gradle.kts" {
+                    match Fs.read_file!(fp) {
+                        Result.Ok(txt) => {
+                            let lo = Str.lower(txt)
+                            if Str.contains(lo, "org.springframework.boot") || Str.contains(lo, "bootjar") {
+                                pc_tokens = push(pc_tokens, "gradle:bootJar")
+                            }
+                            if Str.contains(lo, "shadow") {
+                                pc_tokens = push(pc_tokens, "gradle:shadowJar")
+                            }
+                        },
+                        Result.Err(_) => {},
+                    }
+                } else if e == "build.zig.zon" {
+                    match Fs.read_file!(fp) {
+                        Result.Ok(txt) => {
+                            if Str.contains(txt, "\"0.13.") { pc_tokens = push(pc_tokens, "zig_ver:0.13") }
+                            if Str.contains(txt, "\"0.14.") { pc_tokens = push(pc_tokens, "zig_ver:0.14") }
+                            if Str.contains(txt, "\"0.15.") { pc_tokens = push(pc_tokens, "zig_ver:0.15") }
+                            if Str.contains(txt, "\"0.16.") { pc_tokens = push(pc_tokens, "zig_ver:0.16") }
+                        },
+                        Result.Err(_) => {},
+                    }
+                } else if e == "pyproject.toml" {
+                    match Fs.read_file!(fp) {
+                        Result.Ok(txt) => {
+                            let lo = Str.lower(txt)
+                            if Str.contains(lo, "hatch-vcs") { pc_tokens = push(pc_tokens, "py_build:hatch-vcs") }
+                            if Str.contains(lo, "hatch-fancy-pypi-readme") { pc_tokens = push(pc_tokens, "py_build:hatch-fancy-pypi-readme") }
+                            if Str.contains(lo, "setuptools-scm") { pc_tokens = push(pc_tokens, "py_build:setuptools-scm") }
+                            if Str.contains(lo, "flit-core") || Str.contains(lo, "flit_core") { pc_tokens = push(pc_tokens, "py_build:flit-core") }
+                            if Str.contains(lo, "poetry-core") { pc_tokens = push(pc_tokens, "py_build:poetry-core") }
+                            // Parse [project] dependencies = [ ... ]
+                            var in_proj = false
+                            var in_deps = false
+                            for raw_ln in Str.lines(txt) {
+                                let t = Str.trim(raw_ln)
+                                if Str.starts_with(t, "[") {
+                                    in_proj = t == "[project]"
+                                    in_deps = false
+                                    continue
+                                }
+                                if in_proj && Str.starts_with(t, "dependencies") && Str.contains(t, "[") {
+                                    in_deps = true
+                                    if Str.contains(t, "]") { in_deps = false }
+                                    continue
+                                }
+                                if in_deps {
+                                    if Str.starts_with(t, "]") {
+                                        in_deps = false
+                                        continue
+                                    }
+                                    // Skip environment-marker conditional deps (e.g. `; python_version < '3.11'`)
+                                    if Str.contains(t, ";") { continue }
+                                    var dep = Str.replace(t, "\"", "")
+                                    dep = Str.replace(dep, "'", "")
+                                    dep = Str.replace(dep, ",", "")
+                                    dep = Str.trim(dep)
+                                    // Strip version specifiers / extras
+                                    for sep in [">=", "<=", "==", "!=", "~=", ">", "<", "[", " "] {
+                                        let si = Str.find(dep, sep)
+                                        if si > 0 { dep = Str.substr(dep, 0, si) }
+                                    }
+                                    dep = Str.lower(Str.replace(Str.trim(dep), "_", "-"))
+                                    if len(dep) >= 2 && !Str.starts_with(dep, "#") {
+                                        pc_tokens = push(pc_tokens, "py_dep:" + dep)
+                                    }
+                                }
+                            }
+                        },
+                        Result.Err(_) => {},
+                    }
+                }
+            }
+        },
+        Result.Err(_) => {},
+    }
+
+    for sub in ["src", "include"] {
+        let sdir = scan_root + "/" + sub
+        if Fs.is_dir!(sdir) {
+            match Fs.read_dir!(sdir) {
+                Result.Ok(entries) => {
+                    var scanned = 0
+                    for e in entries {
+                        if Str.ends_with(e, ".c") || Str.ends_with(e, ".h") {
+                            headers = collect_headers_from_file!(sdir + "/" + e, 60, headers)
+                            scanned += 1
+                            if scanned >= 24 { break }
+                        }
+                    }
+                },
+                Result.Err(_) => {},
+            }
+        }
+    }
+
+    return Comp.detect_recipe_in(rref, subdir, rev, nar_hash, files, headers, pc_tokens)
+}
+
+fn ensure_git_intent_to_add!(project_dir: str, rel_path: str) {
+    if !Fs.exists!(project_dir + "/.git") {
+        return
+    }
+    let spec = Os.cmd("git", ["add", "-N", rel_path]) |> Os.with_cwd(project_dir)
+    let _ = Os.exec_with!(spec)
+}
+
+// Stage 3: Write `./nix/<name>.nix` (unless passthrough) and wire into `flake.nix` with snapshot.
+// Returns relative derivation path (or "" for passthrough).
+pub fn write_and_wire!(project_dir: str, rec: Comp.ComposeRecipe) -> Result<str, str> {
+    let fpath = project_dir + "/flake.nix"
+    if !Fs.exists!(fpath) {
+        let _ = NixOps.init_flake!(project_dir, false)?
+        ensure_git_intent_to_add!(project_dir, "flake.nix")
+    } else {
+        NixOps.snapshot_current!(project_dir, "before compose " + rec.name)
+    }
+
+    var rel_drv = ""
+    var rhs_expr = ""
+    var in_name = ""
+    var in_url = ""
+    var non_flake = false
+
+    if rec.strategy == "flake_passthrough" {
+        in_name = rec.name
+        in_url = rec.flake_url
+        rhs_expr = "inputs." + rec.name + ".packages.$" + "{pkgs.stdenv.hostPlatform.system}.default"
+    } else {
+        let nix_dir = project_dir + "/nix"
+        if !Fs.is_dir!(nix_dir) {
+            let _ = Fs.mkdir_all!(nix_dir)?
+        }
+        rel_drv = "nix/" + rec.name + ".nix"
+        let drv_nix = Comp.render_derivation_nix(rec)
+        let _ = Fs.write_file!(project_dir + "/" + rel_drv, drv_nix)?
+        ensure_git_intent_to_add!(project_dir, rel_drv)
+        if rec.strategy == "java_gradle" {
+            let rel_deps = "nix/" + rec.name + "-deps.json"
+            if !Fs.exists!(project_dir + "/" + rel_deps) {
+                let _ = Fs.write_file!(project_dir + "/" + rel_deps, "{}\n")?
+            }
+            ensure_git_intent_to_add!(project_dir, rel_deps)
+        }
+        if rec.use_flake_input {
+            in_name = rec.name + "-src"
+            in_url = rec.flake_url
+            non_flake = true
+            rhs_expr = "pkgs.callPackage ./" + rel_drv + " { repoSrc = inputs." + in_name + "; }"
+        } else {
+            rhs_expr = "pkgs.callPackage ./" + rel_drv + " { }"
+        }
+    }
+
+    let cur = Fs.read_file!(fpath)?
+    let next_flake = Flake.upsert_composed_package_ext(cur, rec.name, rhs_expr, in_name, in_url, non_flake)?
+    let _ = Fs.write_file!(fpath, next_flake)?
+    ensure_git_intent_to_add!(project_dir, "flake.nix")
+    return Result.Ok(rel_drv)
+}
+
+// Rewrite `./nix/<name>.nix` after a recipe heal step.
+pub fn rewrite_derivation!(project_dir: str, rec: Comp.ComposeRecipe) -> Result<str, str> {
+    let rel_drv = "nix/" + rec.name + ".nix"
+    let drv_nix = Comp.render_derivation_nix(rec)
+    let _ = Fs.write_file!(project_dir + "/" + rel_drv, drv_nix)?
+    ensure_git_intent_to_add!(project_dir, rel_drv)
+    return Result.Ok(drv_nix)
+}
+
+// Populate `./nix/<pkg_name>-deps.json` for Gradle `mitmCache` via Nix's updateScript.
+pub fn update_gradle_mitm_cache!(project_dir: str, pkg_name: str) -> Result<(bool, str, i64), str> {
+    let t0 = Time.now_ms!()
+    let bspec = Os.cmd("nix", ["build", ".#" + pkg_name + ".mitmCache.updateScript", "--no-link", "--print-out-paths"]) |> Os.with_cwd(project_dir)
+    let bout = Os.exec_with!(bspec)?
+    if bout.status != 0 {
+        return Result.Ok((false, tail_lines(bout.stderr + "\n" + bout.stdout, 10), Time.now_ms!() - t0))
+    }
+    let lines = Str.lines(Str.trim(bout.stdout))
+    let script_path = if len(lines) > 0 { Str.trim(lines[len(lines) - 1]) } else { "" }
+    if len(script_path) == 0 {
+        return Result.Ok((false, "empty updateScript store path", Time.now_ms!() - t0))
+    }
+    let rel_deps = "nix/" + pkg_name + "-deps.json"
+    let rspec = Os.cmd(script_path, [rel_deps]) |> Os.with_cwd(project_dir)
+    let rout = Os.exec_with!(rspec)?
+    let elapsed = Time.now_ms!() - t0
+    if rout.status == 0 {
+        ensure_git_intent_to_add!(project_dir, rel_deps)
+        return Result.Ok((true, "populated " + rel_deps, elapsed))
+    }
+    return Result.Ok((false, tail_lines(rout.stderr + "\n" + rout.stdout, 10), elapsed))
+}
+
+// Stage 4: Run a single `nix build .#<pkg_name> --no-link --print-out-paths`.
+// Returns (ok, out_path, stderr, elapsed_ms).
+pub fn build_once!(project_dir: str, pkg_name: str) -> Result<(bool, str, str, i64), str> {
+    let t0 = Time.now_ms!()
+    let spec = Os.cmd("nix", ["build", ".#" + pkg_name, "--no-link", "--print-out-paths"]) |> Os.with_cwd(project_dir)
+    let out = Os.exec_with!(spec)?
+    let elapsed = Time.now_ms!() - t0
+    if out.status == 0 {
+        let lines = Str.lines(Str.trim(out.stdout))
+        let out_path = if len(lines) > 0 { Str.trim(lines[len(lines) - 1]) } else { "" }
+        return Result.Ok((true, out_path, "", elapsed))
+    }
+    return Result.Ok((false, "", out.stderr + "\n" + out.stdout, elapsed))
+}
+
+// Query SIMD brain fallback if Doctor didn't find a curated package for a missing header/lib/bin.
+pub fn simd_fallback_pkg!(project_dir: str, diag: Doc.Diagnosis) -> str {
+    if len(diag.suggested_pkgs) > 0 {
+        return ""
+    }
+    if diag.kind != "missing_header" && diag.kind != "missing_lib" && diag.kind != "missing_bin" {
+        return ""
+    }
+    // Extract needle inside (...) in diag.title
+    let lp = Str.find(diag.title, "(")
+    let rp = Str.find(diag.title, ")")
+    if lp < 0 || rp <= lp + 1 {
+        return ""
+    }
+    let needle = Str.trim(Str.substr(diag.title, lp + 1, rp - lp - 1))
+    match Store.find_packages!(project_dir, needle, 1) {
+        Result.Ok(pair) => {
+            if len(pair.0) > 0 && pair.0[0].score >= 0.45 {
+                return pair.0[0].attr
+            }
+        },
+        Result.Err(_) => {},
+    }
+    return ""
+}
+
+fn detect_entrypoint_bin!(out_path: str, fallback: str) -> str {
+    let bdir = out_path + "/bin"
+    if !Fs.is_dir!(bdir) { return fallback }
+    match Fs.read_dir!(bdir) {
+        Result.Ok(entries) => {
+            if len(entries) == 0 { return fallback }
+            for e in entries {
+                if e == fallback { return e }
+            }
+            return entries[0]
+        },
+        Result.Err(_) => return fallback,
+    }
+}
+
+// Write `./nix/<name>-image.nix`, wire `<name>-image` into `flake.nix`, and build the OCI image.
+pub fn build_oci_image!(project_dir: str, pkg_name: str, version: str, out_path: str) -> Result<(str, i64), str> {
+    let ep = detect_entrypoint_bin!(out_path, pkg_name)
+    let img_name = pkg_name + "-image"
+    let rel_img = "nix/" + img_name + ".nix"
+    let nix_dir = project_dir + "/nix"
+    if !Fs.is_dir!(nix_dir) {
+        let _ = Fs.mkdir_all!(nix_dir)?
+    }
+    let img_nix = Comp.render_oci_image_nix(pkg_name, version, ep)
+    let _ = Fs.write_file!(project_dir + "/" + rel_img, img_nix)?
+    ensure_git_intent_to_add!(project_dir, rel_img)
+
+    let fpath = project_dir + "/flake.nix"
+    let cur = Fs.read_file!(fpath)?
+    let rhs = "pkgs.callPackage ./" + rel_img + " { pkg = self.packages.$" + "{pkgs.stdenv.hostPlatform.system}." + pkg_name + "; }"
+    let next_flake = Flake.upsert_composed_package_opts(cur, img_name, rhs, "", "", false, false)?
+    let _ = Fs.write_file!(fpath, next_flake)?
+    ensure_git_intent_to_add!(project_dir, "flake.nix")
+
+    let bres = build_once!(project_dir, img_name)?
+    if bres.0 {
+        return Result.Ok((bres.1, bres.3))
+    }
+    return Result.Err("OCI image build failed: " + tail_lines(bres.2, 12))
+}
+
+pub struct OciResult {
+    status: str,           // "ok", "generated_for_target_arch", "dry_run"
+    pkg_name: str,
+    image_attr: str,
+    nix_system: str,       // "" for host, or "x86_64-linux" / "aarch64-linux"
+    build_target: str,     // e.g. ".#packages.x86_64-linux.nginx-image" or ".#nginx-image"
+    file_path: str,        // "nix/<name>-image.nix"
+    image_nix: str,
+    out_path: str,         // /nix/store/...-<name>.tar.gz (when built)
+    is_jar: bool,
+    entrypoint: str,
+    elapsed_ms: i64,
+    note: str,
+}
+
+fn detect_jar_rel_path!(out_path: str) -> str {
+    let jdir = out_path + "/share/java"
+    if !Fs.is_dir!(jdir) { return "" }
+    match Fs.read_dir!(jdir) {
+        Result.Ok(entries) => {
+            var fallback = ""
+            for e in entries {
+                if Str.ends_with(e, ".jar") {
+                    if !Str.contains(e, "-sources.jar") && !Str.contains(e, "-javadoc.jar") && !Str.contains(e, "-examples.jar") {
+                        return "share/java/" + e
+                    }
+                    if len(fallback) == 0 { fallback = "share/java/" + e }
+                }
+            }
+            return fallback
+        },
+        Result.Err(_) => return "",
+    }
+}
+
+fn build_target_once!(project_dir: str, flake_target: str) -> Result<(bool, str, str, i64), str> {
+    let t0 = Time.now_ms!()
+    let spec = Os.cmd("nix", ["build", flake_target, "--no-link", "--print-out-paths"]) |> Os.with_cwd(project_dir)
+    let out = Os.exec_with!(spec)?
+    let elapsed = Time.now_ms!() - t0
+    if out.status == 0 {
+        let lines = Str.lines(Str.trim(out.stdout))
+        let out_path = if len(lines) > 0 { Str.trim(lines[len(lines) - 1]) } else { "" }
+        return Result.Ok((true, out_path, "", elapsed))
+    }
+    return Result.Ok((false, "", out.stderr + "\n" + out.stdout, elapsed))
+}
+
+// Wrap ANY composed package, Java JAR, or plain nixpkgs attr (e.g. `nginx`) into a layered OCI image.
+pub fn compose_oci!(
+    project_dir: str,
+    raw_pkg: str,
+    arch: str,
+    entrypoint_override: str,
+    ports: [str],
+    envs: [str],
+    extra_pkgs: [str],
+    dry_run: bool
+) -> Result<OciResult, str> {
+    let pkg_name = Str.trim(raw_pkg)
+    if len(pkg_name) == 0 {
+        return Result.Err("package name is required")
+    }
+    let clean_name = Comp.sanitize_pkg_name(pkg_name)
+    let img_attr = clean_name + "-image"
+    let nix_sys = Comp.arch_to_nix_system(arch)
+
+    let fpath = project_dir + "/flake.nix"
+    if !dry_run && !Fs.exists!(fpath) {
+        let _ = NixOps.init_flake!(project_dir, false)?
+        ensure_git_intent_to_add!(project_dir, "flake.nix")
+    }
+    let cur_flake = NixOps.read_flake_nix!(project_dir)
+    let is_composed = Fs.exists!(project_dir + "/nix/" + clean_name + ".nix") || Str.contains(cur_flake, clean_name + " =")
+    let from_nixpkgs = !is_composed
+
+    // Inspect local build output if available to auto-detect JAR vs static web (dist/build) vs binary entrypoint
+    var is_jar = false
+    var jar_rel = ""
+    var is_static = false
+    var static_dir = ""
+    var ep_bin = Str.trim(entrypoint_override)
+    if !dry_run && is_composed && len(ep_bin) == 0 {
+        match build_once!(project_dir, clean_name) {
+            Result.Ok(br) => {
+                if br.0 && len(br.1) > 0 {
+                    let jr = detect_jar_rel_path!(br.1)
+                    if len(jr) > 0 && !Fs.is_dir!(br.1 + "/bin") {
+                        is_jar = true
+                        jar_rel = jr
+                    } else if !Fs.is_dir!(br.1 + "/bin") && Fs.is_dir!(br.1 + "/dist") {
+                        is_static = true
+                        static_dir = "dist"
+                    } else if !Fs.is_dir!(br.1 + "/bin") && Fs.is_dir!(br.1 + "/build") {
+                        is_static = true
+                        static_dir = "build"
+                    } else {
+                        ep_bin = detect_entrypoint_bin!(br.1, clean_name)
+                    }
+                }
+            },
+            Result.Err(_) => {},
+        }
+    }
+    if len(ep_bin) == 0 && !is_jar && !is_static {
+        ep_bin = clean_name
+    }
+
+    let regs = load_project_registries!(project_dir)
+    let spec = Comp.OciSpec {
+        pkg_name: pkg_name,
+        image_name: clean_name,
+        tag: "latest",
+        arch: arch,
+        is_jar: is_jar,
+        is_static_web: is_static,
+        entrypoint_bin: ep_bin,
+        jar_rel_path: jar_rel,
+        static_dir: static_dir,
+        ports: ports,
+        envs: envs,
+        extra_pkgs: extra_pkgs,
+        ca_bundle: regs.ca_bundle,
+        from_nixpkgs: from_nixpkgs,
+    }
+    let img_nix = Comp.render_oci_image_spec(spec)
+    let rel_img = "nix/" + img_attr + ".nix"
+    let build_target = if len(nix_sys) > 0 {
+        ".#packages." + nix_sys + "." + img_attr
+    } else {
+        ".#" + img_attr
+    }
+
+    if dry_run {
+        return Result.Ok(OciResult {
+            status: "dry_run",
+            pkg_name: pkg_name,
+            image_attr: img_attr,
+            nix_system: nix_sys,
+            build_target: build_target,
+            file_path: rel_img,
+            image_nix: img_nix,
+            out_path: "",
+            is_jar: is_jar,
+            entrypoint: if is_jar { "java -jar " + jar_rel } else { "/bin/" + ep_bin },
+            elapsed_ms: 0,
+            note: "dry-run only",
+        })
+    }
+
+    NixOps.snapshot_current!(project_dir, "before oci " + clean_name)
+    let nix_dir = project_dir + "/nix"
+    if !Fs.is_dir!(nix_dir) {
+        let _ = Fs.mkdir_all!(nix_dir)?
+    }
+    let _ = Fs.write_file!(project_dir + "/" + rel_img, img_nix)?
+    ensure_git_intent_to_add!(project_dir, rel_img)
+
+    let pkg_arg = if from_nixpkgs {
+        "pkgs." + pkg_name
+    } else {
+        "self.packages.$" + "{pkgs.stdenv.hostPlatform.system}." + clean_name
+    }
+    let rhs = "pkgs.callPackage ./" + rel_img + " { pkg = " + pkg_arg + "; }"
+    let cur = Fs.read_file!(fpath)?
+    let next_flake = Flake.upsert_composed_package_opts(cur, img_attr, rhs, "", "", false, false)?
+    let _ = Fs.write_file!(fpath, next_flake)?
+    ensure_git_intent_to_add!(project_dir, "flake.nix")
+
+    let bres = build_target_once!(project_dir, build_target)?
+    if bres.0 {
+        return Result.Ok(OciResult {
+            status: "ok",
+            pkg_name: pkg_name,
+            image_attr: img_attr,
+            nix_system: nix_sys,
+            build_target: build_target,
+            file_path: rel_img,
+            image_nix: img_nix,
+            out_path: bres.1,
+            is_jar: is_jar,
+            entrypoint: if is_jar { "java -jar " + jar_rel } else { "/bin/" + ep_bin },
+            elapsed_ms: bres.3,
+            note: "OCI image built successfully",
+        })
+    }
+
+    // If targeting Linux from macOS without a linux-builder, report cleanly that the recipe is ready for Linux CI!
+    if len(nix_sys) > 0 && (Str.contains(bres.2, "is required to build") || Str.contains(bres.2, "cannot build") || Str.contains(bres.2, "no builder") || Str.contains(bres.2, "failed dependency")) {
+        return Result.Ok(OciResult {
+            status: "generated_for_target_arch",
+            pkg_name: pkg_name,
+            image_attr: img_attr,
+            nix_system: nix_sys,
+            build_target: build_target,
+            file_path: rel_img,
+            image_nix: img_nix,
+            out_path: "",
+            is_jar: is_jar,
+            entrypoint: if is_jar { "java -jar " + jar_rel } else { "/bin/" + ep_bin },
+            elapsed_ms: bres.3,
+            note: "Wired " + rel_img + " in flake.nix. Run `nix build " + build_target + "` on a " + nix_sys + " runner (or enable Determinate Nix linux-builder).",
+        })
+    }
+
+    return Result.Err("OCI build failed (" + build_target + "): " + tail_lines(bres.2, 12))
+}
+
+// Full end-to-end compose pipeline (used by CLI `wanix compose` and MCP `wanix_compose`).
+pub fn compose_repo!(
+    project_dir: str,
+    raw_url: str,
+    ref_override: str,
+    name_override: str,
+    max_retries: i64,
+    dry_run: bool
+) -> Result<ComposeResult, str> {
+    return compose_repo_ext!(project_dir, raw_url, ref_override, name_override, "", false, max_retries, dry_run)
+}
+
+pub fn compose_repo_ext!(
+    project_dir: str,
+    raw_url: str,
+    ref_override: str,
+    name_override: str,
+    subdir_raw: str,
+    want_oci: bool,
+    max_retries: i64,
+    dry_run: bool
+) -> Result<ComposeResult, str> {
+    return compose_repo_full!(project_dir, raw_url, ref_override, name_override, subdir_raw, want_oci, false, max_retries, dry_run)
+}
+
+pub fn compose_repo_full!(
+    project_dir: str,
+    raw_url: str,
+    ref_override: str,
+    name_override: str,
+    subdir_raw: str,
+    want_oci: bool,
+    submodules: bool,
+    max_retries: i64,
+    dry_run: bool
+) -> Result<ComposeResult, str> {
+    let subdir = Comp.clean_subdir(subdir_raw)
+    let eff_name = if len(Str.trim(name_override)) > 0 {
+        name_override
+    } else if len(subdir) > 0 {
+        Comp.subdir_basename(subdir)
+    } else {
+        ""
+    }
+    let rref = Comp.parse_repo_url_ext(raw_url, ref_override, eff_name, submodules)?
+    var steps: [ComposeStep] = []
+    var heals: [str] = []
+
+    // 1. Prefetch
+    let pf = prefetch_repo!(rref)?
+    let rev = pf.0
+    let nar_hash = pf.1
+    let store_path = pf.2
+    let short_rev = if len(rev) > 8 { Str.substr(rev, 0, 8) } else { rev }
+    steps = push(steps, ComposeStep {
+        stage: "prefetch",
+        ok: true,
+        ms: pf.3,
+        detail: rref.flake_url + " @ " + short_rev,
+    })
+
+    // 2. Deep scan (at repo root or --subdir) + apply corporate registries from wanix.toml if present
+    let t_scan = Time.now_ms!()
+    if len(subdir) > 0 && !Fs.is_dir!(store_path + "/" + subdir) {
+        return Result.Err("subdir not found in repository: " + subdir)
+    }
+    var rec = scan_source_tree_in!(store_path, subdir, rref, rev, nar_hash)
+    let regs = load_project_registries!(project_dir)
+    rec = Comp.apply_registries(rec, regs)
+    steps = push(steps, ComposeStep {
+        stage: "scan",
+        ok: true,
+        ms: Time.now_ms!() - t_scan,
+        detail: rec.strategy + " (" + rec.builder_label + ")" + (if len(subdir) > 0 { " [" + subdir + "]" } else { "" }),
+    })
+
+    let drv_nix = if rec.strategy == "flake_passthrough" { "" } else { Comp.render_derivation_nix(rec) }
+    if dry_run {
+        return Result.Ok(ComposeResult {
+            status: "dry_run",
+            name: rec.name,
+            subdir: subdir,
+            strategy: rec.strategy,
+            builder_label: rec.builder_label,
+            flake_url: rec.flake_url,
+            rev: rec.rev,
+            derivation_path: if rec.strategy == "flake_passthrough" { "" } else { "nix/" + rec.name + ".nix" },
+            derivation_nix: drv_nix,
+            out_path: "",
+            oci_image_path: "",
+            attempts: 0,
+            heals: [],
+            steps: steps,
+            last_diagnosis: empty_diag(),
+            stderr_tail: "",
+        })
+    }
+
+    // 3. Write & wire flake.nix
+    let t_wire = Time.now_ms!()
+    let rel_drv = write_and_wire!(project_dir, rec)?
+    steps = push(steps, ComposeStep {
+        stage: "synthesize",
+        ok: true,
+        ms: Time.now_ms!() - t_wire,
+        detail: if len(rel_drv) > 0 { "wrote " + rel_drv + " & wired flake.nix" } else { "wired flake input " + rec.name },
+    })
+
+    // 3b. For Gradle mitmCache, run the one-shot updateScript to lock ./nix/<name>-deps.json
+    if rec.strategy == "java_gradle" {
+        match update_gradle_mitm_cache!(project_dir, rec.name) {
+            Result.Ok(ur) => {
+                steps = push(steps, ComposeStep {
+                    stage: "gradle-deps",
+                    ok: ur.0,
+                    ms: ur.2,
+                    detail: ur.1,
+                })
+            },
+            Result.Err(e) => {
+                steps = push(steps, ComposeStep {
+                    stage: "gradle-deps",
+                    ok: false,
+                    ms: 0,
+                    detail: e,
+                })
+            },
+        }
+    }
+
+    // 4. Build -> Diagnose -> Heal loop
+    let limit = if max_retries < 1 { 1 } else if max_retries > 6 { 6 } else { max_retries }
+    var attempt = 0
+    var last_diag = empty_diag()
+    var last_err = ""
+    var cur_nix = drv_nix
+
+    while attempt < limit {
+        attempt += 1
+        let bres = build_once!(project_dir, rec.name)?
+        if bres.0 {
+            steps = push(steps, ComposeStep {
+                stage: "build#" + Conv.i64_to_str(attempt),
+                ok: true,
+                ms: bres.3,
+                detail: bres.1,
+            })
+            var oci_out = ""
+            if want_oci && rec.strategy != "helm_chart" {
+                match build_oci_image!(project_dir, rec.name, rec.version, bres.1) {
+                    Result.Ok(ores) => {
+                        oci_out = ores.0
+                        steps = push(steps, ComposeStep {
+                            stage: "oci-image",
+                            ok: true,
+                            ms: ores.1,
+                            detail: ores.0,
+                        })
+                    },
+                    Result.Err(oe) => {
+                        steps = push(steps, ComposeStep {
+                            stage: "oci-image",
+                            ok: false,
+                            ms: 0,
+                            detail: oe,
+                        })
+                    },
+                }
+            }
+            return Result.Ok(ComposeResult {
+                status: "ok",
+                name: rec.name,
+                subdir: subdir,
+                strategy: rec.strategy,
+                builder_label: rec.builder_label,
+                flake_url: rec.flake_url,
+                rev: rec.rev,
+                derivation_path: rel_drv,
+                derivation_nix: cur_nix,
+                out_path: bres.1,
+                oci_image_path: oci_out,
+                attempts: attempt,
+                heals: heals,
+                steps: steps,
+                last_diagnosis: empty_diag(),
+                stderr_tail: "",
+            })
+        }
+
+        last_err = bres.2
+        last_diag = Doc.diagnose_error(last_err)
+        steps = push(steps, ComposeStep {
+            stage: "build#" + Conv.i64_to_str(attempt),
+            ok: false,
+            ms: bres.3,
+            detail: last_diag.title,
+        })
+
+        // Handle untracked file automatically
+        if last_diag.kind == "untracked_file" && len(last_diag.untracked_path) > 0 {
+            ensure_git_intent_to_add!(project_dir, last_diag.untracked_path)
+            let note = "attempt " + Conv.i64_to_str(attempt) + ": git add -N " + last_diag.untracked_path
+            heals = push(heals, note)
+            steps = push(steps, ComposeStep { stage: "heal#" + Conv.i64_to_str(attempt), ok: true, ms: 0, detail: note })
+            continue
+        }
+
+        if rec.strategy == "flake_passthrough" {
+            break
+        }
+
+        let fb = simd_fallback_pkg!(project_dir, last_diag)
+        let patched = Comp.patch_recipe_from_diagnosis(rec, last_diag, fb)
+        if len(patched.1) == 0 {
+            break
+        }
+        rec = patched.0
+        cur_nix = rewrite_derivation!(project_dir, rec)?
+        let note = "attempt " + Conv.i64_to_str(attempt) + ": " + patched.1
+        heals = push(heals, note)
+        steps = push(steps, ComposeStep { stage: "heal#" + Conv.i64_to_str(attempt), ok: true, ms: 0, detail: patched.1 })
+
+        // Teach the local SIMD brain when we resolved a missing header/lib/bin!
+        if (last_diag.kind == "missing_header" || last_diag.kind == "missing_lib" || last_diag.kind == "missing_bin") && len(last_diag.suggested_pkgs) > 0 {
+            let _ = Store.teach_package!(project_dir, last_diag.title, last_diag.suggested_pkgs[0])
+        }
+    }
+
+    return Result.Ok(ComposeResult {
+        status: "needs_manual_fix",
+        name: rec.name,
+        subdir: subdir,
+        strategy: rec.strategy,
+        builder_label: rec.builder_label,
+        flake_url: rec.flake_url,
+        rev: rec.rev,
+        derivation_path: rel_drv,
+        derivation_nix: cur_nix,
+        out_path: "",
+        oci_image_path: "",
+        attempts: attempt,
+        heals: heals,
+        steps: steps,
+        last_diagnosis: last_diag,
+        stderr_tail: tail_lines(last_err, 20),
+    })
+}
