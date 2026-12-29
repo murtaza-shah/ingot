@@ -295,7 +295,7 @@ fn test_dynamic_composition_core!() {
         ca_bundle: "certs/corp-ca.pem",
         from_nixpkgs: false,
     })
-    Test.assert_true!(Str.contains(jar_oci, "pkgs.jre_minimal"), "JAR OCI includes jre_minimal")
+    Test.assert_true!(Str.contains(jar_oci, "pkgs.jre_headless"), "JAR OCI includes jre_headless")
     Test.assert_true!(Str.contains(jar_oci, "\"-jar\""), "JAR OCI uses java -jar entrypoint")
     Test.assert_true!(Str.contains(jar_oci, "\"8080/tcp\" = {};"), "OCI exposes port 8080/tcp")
     Test.assert_true!(Str.contains(jar_oci, "JAVA_OPTS=-Xmx256m"), "OCI includes Env")
@@ -346,7 +346,16 @@ fn test_dynamic_composition_core!() {
     let mvn_with_reg = Comp.render_derivation_nix(Comp.apply_registries(mvn_rec, regs))
     Test.assert_true!(Str.contains(mvn_with_reg, "artifactory.corp/artifactory/maven-virtual"), "injects Artifactory Maven mirror settings.xml")
 
-    // 12. CycloneDX 1.5 SBOM & SLSA v1.0 Provenance encoding
+    // 12. CycloneDX 1.5 SBOM & SLSA v1.0 Provenance encoding (hex SHA-256 + Maven PURLs + wired registries)
+    let sample_sri = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=" // SHA-256 of empty bytes
+    let expected_hex = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    Test.assert_eq!(Comp.sri_sha256_to_hex(sample_sri), expected_hex, "converts SRI sha256-base64 to 64-char lowercase hex")
+    let sample_deps_json = "{\"https://repo1.maven.org/maven2\": {\"org/springframework/boot/spring-boot-starter/3.3.2/spring-boot-starter-3.3.2.jar\": {\"hash\": \"" + sample_sri + "\"}}}"
+    let parsed_mdeps = Comp.parse_gradle_deps_json(sample_deps_json)
+    Test.assert_eq!(len(parsed_mdeps), 1, "parses 1 Maven dep from deps.json")
+    Test.assert_eq!(parsed_mdeps[0].purl, "pkg:maven/org.springframework.boot/spring-boot-starter@3.3.2", "builds pkg:maven PURL")
+    Test.assert_eq!(parsed_mdeps[0].sha256_hex, expected_hex, "converts Maven dep SRI hash to hex")
+
     let sample_prov = ComposeOps.ProvenanceReport {
         target: ".#acme-api-image",
         pkg_name: "acme-api-image",
@@ -354,12 +363,13 @@ fn test_dynamic_composition_core!() {
         derivation_file: "nix/acme-api.nix",
         registries: regs,
         substituters: ["https://artifactory.corp.internal/artifactory/nix-cache"],
-        locked_gradle_deps: 0,
+        locked_gradle_deps: len(parsed_mdeps),
+        maven_deps: parsed_mdeps,
         total_paths: 1,
         total_bytes: 7900000,
         closure: [ComposeOps.ProvenanceItem {
             store_path: "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-acme-api-image.tar.gz",
-            nar_hash: "sha256-TESTNARHASH=",
+            nar_hash: sample_sri,
             nar_size: 7900000,
         }],
     }
@@ -367,14 +377,18 @@ fn test_dynamic_composition_core!() {
     Test.assert_true!(Str.contains(cdx, "\"bomFormat\":\"CycloneDX\""), "emits valid CycloneDX bomFormat")
     Test.assert_true!(Str.contains(cdx, "\"specVersion\":\"1.5\""), "emits CycloneDX 1.5")
     Test.assert_true!(Str.contains(cdx, "pkg:nix/acme-api-image.tar.gz"), "includes pkg:nix PURL")
+    Test.assert_true!(Str.contains(cdx, "pkg:maven/org.springframework.boot/spring-boot-starter@3.3.2"), "includes pkg:maven PURL from deps.json")
+    Test.assert_true!(Str.contains(cdx, expected_hex), "emits lowercase hex SHA-256 in CycloneDX")
+    Test.assert_true!(!Str.contains(cdx, "sha256-47DEQpj8"), "does not emit raw SRI base64 in CycloneDX")
     Test.assert_true!(Str.contains(cdx, "wanix:registry:goproxy"), "surfaces Artifactory registry in CycloneDX")
 
     let slsa = Mcp.encode_slsa_json(sample_prov)
     Test.assert_true!(Str.contains(slsa, "https://in-toto.io/Statement/v1"), "emits in-toto v1 statement")
     Test.assert_true!(Str.contains(slsa, "https://slsa.dev/provenance/v1"), "emits SLSA v1.0 predicateType")
-    Test.assert_true!(Str.contains(slsa, "sha256-TESTNARHASH="), "includes cryptographic narHash digest")
+    Test.assert_true!(Str.contains(slsa, expected_hex), "includes lowercase hex sha256 digest in SLSA")
+    Test.assert_true!(Str.contains(slsa, "pkg:maven/org.springframework.boot/spring-boot-starter@3.3.2"), "includes Maven dep in SLSA resolvedDependencies")
 
-    // 13. Python FOD wheelhouse (Artifactory PyPI), multi-module Maven, Spring Boot Gradle, Go modRoot, Static Web OCI
+    // 13. Python FOD wheelhouse (Artifactory PyPI), multi-module Maven (.jar+.war), Spring Boot Gradle, Go modRoot, Static Web OCI
     let py_rec = Comp.detect_recipe(r1, "2222", "sha256-PY=", ["pyproject.toml"], [], [])
     let py_wh = Comp.apply_registries(py_rec, regs)
     Test.assert_eq!(py_wh.strategy, "python_wheels", "switches pyproject.toml to FOD python_wheels when Artifactory pypi is set")
@@ -382,9 +396,41 @@ fn test_dynamic_composition_core!() {
     Test.assert_true!(Str.contains(py_wh_nix, "pip download --dest $out"), "renders FOD pip wheelhouse")
     Test.assert_true!(Str.contains(py_wh_nix, "PIP_INDEX_URL = \"https://artifactory.corp/artifactory/api/pypi/pypi-virtual/simple\";"), "wires Artifactory PyPI URL")
 
-    Test.assert_true!(Str.contains(mvn_with_reg, "find . -path '*/target/*.jar'"), "multi-module Maven collects nested target JARs")
-    let sb_rec = Comp.detect_recipe(r_grad, "3333", "sha256-SB=", ["build.gradle"], [], ["gradle:bootJar"])
-    Test.assert_true!(Str.contains(Comp.render_derivation_nix(sb_rec), "gradleBuildTask = \"bootJar\";"), "detects Spring Boot bootJar")
+    Test.assert_true!(Str.contains(mvn_with_reg, "-name '*.jar' -o -name '*.war'"), "multi-module Maven collects nested target JARs & WARs")
+    Test.assert_true!(Str.contains(mvn_with_reg, "<mirrorOf>central</mirrorOf>"), "Maven mirror defaults to central instead of blunt *")
+    let sb_rec = Comp.detect_recipe(r_grad, "3333", "sha256-SB=", ["build.gradle"], [], ["gradle:bootJar", "jdk:17"])
+    let sb_nix = Comp.render_derivation_nix(sb_rec)
+    Test.assert_true!(Str.contains(sb_nix, "gradleBuildTask = \"bootJar\";"), "detects Spring Boot bootJar")
+    Test.assert_true!(Str.contains(sb_nix, "gradle.override { java = jdk17; javaToolchains = [ jdk17 ]; }"), "overrides Gradle javaToolchains for JDK 17")
+
+    // 14. Polyglot JDK detection, CLI overrides (--jdk, --mvn-flags, --gradle-task, --build-flags, --lfs), input URL dedup, & registry filtering
+    Test.assert_eq!(Comp.detect_jdk_from_pom("<project><properties><java.version>17</java.version><maven.compiler.release>" + "$" + "{java.version}</maven.compiler.release></properties></project>"), 17, "resolves pom.xml java.version indirection")
+    Test.assert_eq!(Comp.detect_jdk_from_pom("<project><properties><maven.compiler.target>1.8</maven.compiler.target></properties></project>"), 8, "normalizes Maven 1.8 -> 8")
+    Test.assert_eq!(Comp.detect_jdk_from_gradle("java { toolchain { languageVersion = JavaLanguageVersion.of(17) } }", ""), 17, "detects Gradle JavaLanguageVersion.of(17)")
+    Test.assert_eq!(Comp.detect_jdk_from_gradle("sourceCompatibility = JavaVersion.VERSION_1_8", ""), 8, "detects Gradle VERSION_1_8 -> 8")
+    Test.assert_eq!(Comp.detect_jdk_from_dotfiles("", "java=17.0.12-tem\n", ""), 17, "detects JDK from .sdkmanrc")
+
+    let ov_grad = Comp.apply_overrides(sb_rec, Comp.ComposeOverrides { jdk: "jdk17", mvn_flags: "", gradle_task: ":hub-docker:assemble", build_flags: "--info", lfs: true })
+    let ov_grad_nix = Comp.render_derivation_nix(ov_grad)
+    Test.assert_true!(Str.contains(ov_grad_nix, "gradleBuildTask = \":hub-docker:assemble\";"), "applies --gradle-task override")
+    Test.assert_true!(Str.contains(ov_grad_nix, "fetchLFS = true;"), "applies --lfs -> fetchLFS = true")
+
+    let rec_rs = Comp.detect_recipe(r1, "5555", "sha256-RS=", ["Cargo.toml", "Cargo.lock"], [], [])
+    let ov_rust = Comp.apply_overrides(rec_rs, Comp.ComposeOverrides { jdk: "", mvn_flags: "", gradle_task: "", build_flags: "--bin api --features pg", lfs: false })
+    Test.assert_true!(Str.contains(Comp.render_derivation_nix(ov_rust), "cargoBuildFlags = [ \"--bin\" \"api\" \"--features\" \"pg\" ];"), "applies polyglot --build-flags to Rust")
+
+    Test.assert_eq!(Flake.find_input_by_url(wired_gl, r_gl.flake_url), "billing-src", "find_input_by_url deduplicates existing monorepo inputs")
+    let filtered_go_regs = Comp.filter_registries_for_derivation(regs, go_with_reg)
+    Test.assert_eq!(filtered_go_regs.goproxy, regs.goproxy, "keeps wired goproxy in provenance")
+    Test.assert_eq!(filtered_go_regs.maven, "", "omits unwired maven registry from Go provenance")
+
+    let jdk_hits = Store.find_packages!("/tmp/wanix-nonexistent-test-dir", "jdk17", 5)
+    match jdk_hits {
+        Result.Ok(pair) => {
+            Test.assert_true!(len(pair.0) > 0 && pair.0[0].attr == "jdk17", "wanix find jdk17 returns jdk17 first")
+        },
+        Result.Err(_) => {},
+    }
 
     let go_mono = Comp.detect_recipe_in(r1, "cmd/ctl", "4444", "sha256-GM=", ["go.mod", "go.sum"], [], ["go:rel_replace"])
     let go_mono_nix = Comp.render_derivation_nix(go_mono)

@@ -248,6 +248,39 @@ pub fn upsert_composed_package(nix_src: str, pkg_name: str, rhs_expr: str, input
     return upsert_composed_package_opts(nix_src, pkg_name, rhs_expr, input_name, input_url, false, true)
 }
 
+// Pure helper: find an existing flake input name in `flake.nix` that already uses `target_url`
+// (prevents duplicate `<name>-src` inputs when composing multiple `--subdir` services from the same monorepo).
+pub fn find_input_by_url(nix_src: str, target_url: str) -> str {
+    let want = Str.trim(target_url)
+    if len(want) == 0 {
+        return ""
+    }
+    let needle = "\"" + want + "\""
+    for raw_line in Str.lines(nix_src) {
+        let line = Str.trim(raw_line)
+        if !Str.contains(line, needle) {
+            continue
+        }
+        // Form 1: `<name>.url = "<url>";`
+        let dot_url = Str.find(line, ".url")
+        if dot_url > 0 {
+            let nm = Str.trim(Str.substr(line, 0, dot_url))
+            if len(nm) > 0 && !Str.contains(nm, " ") {
+                return nm
+            }
+        }
+        // Form 2: `<name> = { url = "<url>"; flake = false; };`
+        let eq = Str.find(line, "=")
+        if eq > 0 && Str.contains(line, "url =") {
+            let nm = Str.trim(Str.substr(line, 0, eq))
+            if len(nm) > 0 && !Str.contains(nm, " ") && !Str.contains(nm, ".") {
+                return nm
+            }
+        }
+    }
+    return ""
+}
+
 pub fn upsert_composed_package_ext(
     nix_src: str,
     pkg_name: str,

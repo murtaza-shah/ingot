@@ -1,4 +1,7 @@
+import std.Conv
+import std.Json
 import std.Map
+import std.Math
 import std.Str
 import src.core.doctor as Doc
 
@@ -9,14 +12,28 @@ import src.core.doctor as Doc
 
 pub struct RegistryConfig {
     goproxy: str,
+    goprivate: str,       // optional GOPRIVATE / GONOSUMDB (e.g. "gitlab.corp/*")
     maven: str,
+    maven_settings: str,  // optional path to custom Maven settings.xml (e.g. "ci/settings.xml")
+    mirror_of: str,       // optional <mirrorOf> value when synthesizing settings.xml (default: "central")
     npm: str,
     pypi: str,
-    ca_bundle: str,  // optional path to corporate root CA PEM (e.g. "certs/corp-ca.pem")
+    pypi_extra: str,      // optional PIP_EXTRA_INDEX_URL for split public+private PyPI
+    ca_bundle: str,       // optional path to corporate root CA PEM (e.g. "certs/corp-ca.pem")
 }
 
 pub fn empty_registries() -> RegistryConfig {
-    return RegistryConfig { goproxy: "", maven: "", npm: "", pypi: "", ca_bundle: "" }
+    return RegistryConfig {
+        goproxy: "",
+        goprivate: "",
+        maven: "",
+        maven_settings: "",
+        mirror_of: "",
+        npm: "",
+        pypi: "",
+        pypi_extra: "",
+        ca_bundle: "",
+    }
 }
 
 // Pure parser for `wanix.toml` `[registries]` section (Artifactory / corporate age-gated mirrors + CA).
@@ -35,42 +52,83 @@ pub fn parse_wanix_toml_registries(toml: str) -> RegistryConfig {
         if eq <= 0 { continue }
         let k = Str.lower(Str.trim(Str.substr(t, 0, eq)))
         var v = Str.trim(Str.substr(t, eq + 1, len(t) - eq - 1))
+        let h_idx = Str.find(v, " #")
+        if h_idx > 0 { v = Str.trim(Str.substr(v, 0, h_idx)) }
         v = Str.replace(v, "\"", "")
         v = Str.replace(v, "'", "")
         v = Str.trim(v)
         if k == "goproxy" { regs.goproxy = v }
+        if k == "goprivate" { regs.goprivate = v }
         if k == "maven" { regs.maven = v }
+        if k == "maven_settings" { regs.maven_settings = v }
+        if k == "mirror_of" { regs.mirror_of = v }
         if k == "npm" { regs.npm = v }
         if k == "pypi" { regs.pypi = v }
+        if k == "pypi_extra" { regs.pypi_extra = v }
         if k == "ca_bundle" || k == "ca" { regs.ca_bundle = v }
     }
     return regs
+}
+
+fn replace_or_push_line(lines: [str], prefix: str, new_line: str) -> [str] {
+    var out: [str] = []
+    var replaced = false
+    for ln in lines {
+        if !replaced && Str.starts_with(ln, prefix) {
+            out = push(out, new_line)
+            replaced = true
+        } else {
+            out = push(out, ln)
+        }
+    }
+    if !replaced {
+        out = push(out, new_line)
+    }
+    return out
+}
+
+fn has_reason_prefix(reasons: [str], prefix: str) -> bool {
+    for r in reasons {
+        if Str.starts_with(r, prefix) { return true }
+    }
+    return false
 }
 
 // Inject corporate/Artifactory registry mirrors & CA bundle into a ComposeRecipe so every dependency fetch
 // honors internal age-gating & firewall scanning.
 pub fn apply_registries(rec: ComposeRecipe, regs: RegistryConfig) -> ComposeRecipe {
     var next = rec
-    if rec.strategy == "go_module" && len(regs.goproxy) > 0 {
-        next.extra_lines = push_unique(next.extra_lines, "GOPROXY = \"" + regs.goproxy + "\";")
-        next.reasons = push(next.reasons, "registry(goproxy) -> " + regs.goproxy)
-    }
-    if rec.strategy == "java_maven" && len(regs.maven) > 0 {
-        let settings_expr = "mvnParameters = \"-s $" + "{pkgs.writeText \"settings.xml\" ''<settings><mirrors><mirror><id>corp</id><mirrorOf>*</mirrorOf><url>" + regs.maven + "</url></mirror></mirrors></settings>''} -DskipTests\";"
-        var filtered: [str] = []
-        for ln in next.extra_lines {
-            if !Str.starts_with(ln, "mvnParameters") {
-                filtered = push(filtered, ln)
-            }
+    if rec.strategy == "go_module" {
+        if len(regs.goproxy) > 0 {
+            next.extra_lines = push_unique(next.extra_lines, "GOPROXY = \"" + regs.goproxy + "\";")
+            next.reasons = push(next.reasons, "registry(goproxy) -> " + regs.goproxy)
         }
-        next.extra_lines = push(filtered, settings_expr)
-        next.reasons = push(next.reasons, "registry(maven) -> " + regs.maven)
+        if len(regs.goprivate) > 0 {
+            next.extra_lines = push_unique(next.extra_lines, "GOPRIVATE = \"" + regs.goprivate + "\";")
+            next.extra_lines = push_unique(next.extra_lines, "GONOSUMDB = \"" + regs.goprivate + "\";")
+            next.reasons = push(next.reasons, "registry(goprivate) -> " + regs.goprivate)
+        }
+    }
+    if rec.strategy == "java_maven" {
+        let has_in_repo_settings = has_reason_prefix(next.reasons, "in-repo maven settings:")
+        if len(regs.maven_settings) > 0 {
+            let settings_expr = "mvnParameters = \"-s $" + "{./../" + regs.maven_settings + "} -DskipTests\";"
+            next.extra_lines = replace_or_push_line(next.extra_lines, "mvnParameters", settings_expr)
+            next.reasons = push(next.reasons, "registry(maven_settings) -> " + regs.maven_settings)
+        } else if !has_in_repo_settings && len(regs.maven) > 0 {
+            let mof = if len(regs.mirror_of) > 0 { regs.mirror_of } else { "central" }
+            let settings_expr = "mvnParameters = \"-s $" + "{pkgs.writeText \"settings.xml\" ''<settings><mirrors><mirror><id>corp</id><mirrorOf>" + mof + "</mirrorOf><url>" + regs.maven + "</url></mirror></mirrors></settings>''} -DskipTests\";"
+            next.extra_lines = replace_or_push_line(next.extra_lines, "mvnParameters", settings_expr)
+            next.reasons = push(next.reasons, "registry(maven, mirrorOf=" + mof + ") -> " + regs.maven)
+        }
     }
     if (rec.strategy == "node_npm" || rec.strategy == "node_pnpm" || rec.strategy == "node_yarn") && len(regs.npm) > 0 {
-        next.extra_lines = push_unique(next.extra_lines, "npm_config_registry = \"" + regs.npm + "\";")
-        next.reasons = push(next.reasons, "registry(npm) -> " + regs.npm)
+        if !has_reason_prefix(next.reasons, "in-repo scoped .npmrc") {
+            next.extra_lines = push_unique(next.extra_lines, "npm_config_registry = \"" + regs.npm + "\";")
+            next.reasons = push(next.reasons, "registry(npm) -> " + regs.npm)
+        }
     }
-    if (rec.strategy == "python_pyproject" || rec.strategy == "python_wheels") && len(regs.pypi) > 0 {
+    if (rec.strategy == "python_pyproject" || rec.strategy == "python_wheels") && (len(regs.pypi) > 0 || len(regs.pypi_extra) > 0) {
         // When an internal Artifactory PyPI is configured, switch to FOD wheelhouse mode so
         // internal/audited wheels (even ones absent from nixpkgs) are fetched & hash-locked!
         if rec.strategy == "python_pyproject" {
@@ -80,8 +138,14 @@ pub fn apply_registries(rec: ComposeRecipe, regs: RegistryConfig) -> ComposeReci
             next.native_build_inputs = ["python312", "python312Packages.pip"]
             next.extra_lines = []
         }
-        next.extra_lines = push_unique(next.extra_lines, "PIP_INDEX_URL = \"" + regs.pypi + "\";")
-        next.reasons = push(next.reasons, "registry(pypi) -> " + regs.pypi)
+        if len(regs.pypi) > 0 {
+            next.extra_lines = push_unique(next.extra_lines, "PIP_INDEX_URL = \"" + regs.pypi + "\";")
+            next.reasons = push(next.reasons, "registry(pypi) -> " + regs.pypi)
+        }
+        if len(regs.pypi_extra) > 0 {
+            next.extra_lines = push_unique(next.extra_lines, "PIP_EXTRA_INDEX_URL = \"" + regs.pypi_extra + "\";")
+            next.reasons = push(next.reasons, "registry(pypi_extra) -> " + regs.pypi_extra)
+        }
     }
     if len(regs.ca_bundle) > 0 {
         next.extra_lines = push_unique(next.extra_lines, "SSL_CERT_FILE = ./../" + regs.ca_bundle + ";")
@@ -683,8 +747,20 @@ pub fn detect_recipe_in(
 
     // 7. Node.js — pnpm / yarn / npm (detected by lockfile)
     if Map.has(has_file, "package.json") {
+        var node_attr = "nodejs_22"
+        var scoped_npmrc = false
+        for t in pc_tokens {
+            if Str.starts_with(t, "node:") {
+                let na = Str.substr(t, 5, len(t) - 5)
+                if len(na) > 0 { node_attr = na }
+            }
+            if t == "npm:scoped_npmrc" { scoped_npmrc = true }
+        }
+        if scoped_npmrc {
+            reasons = push(reasons, "in-repo scoped .npmrc preserved")
+        }
         if Map.has(has_file, "pnpm-lock.yaml") {
-            native_inputs = push_unique(native_inputs, "nodejs_22")
+            native_inputs = push_unique(native_inputs, node_attr)
             native_inputs = push_unique(native_inputs, "pnpm")
             native_inputs = push_unique(native_inputs, "pnpmConfigHook")
             native_inputs = push_unique(native_inputs, "npmHooks.npmInstallHook")
@@ -701,7 +777,7 @@ pub fn detect_recipe_in(
                 subdir: subdir,
                 rev: rev,
                 nar_hash: nar_hash,
-            use_flake_input: rref.use_flake_input,
+                use_flake_input: rref.use_flake_input,
                 strategy: "node_pnpm",
                 builder_label: "pkgs.fetchPnpmDeps + pnpmConfigHook",
                 native_build_inputs: native_inputs,
@@ -713,7 +789,7 @@ pub fn detect_recipe_in(
             }
         }
         if Map.has(has_file, "yarn.lock") {
-            native_inputs = push_unique(native_inputs, "nodejs_22")
+            native_inputs = push_unique(native_inputs, node_attr)
             native_inputs = push_unique(native_inputs, "yarn")
             native_inputs = push_unique(native_inputs, "yarnConfigHook")
             native_inputs = push_unique(native_inputs, "npmHooks.npmInstallHook")
@@ -730,7 +806,7 @@ pub fn detect_recipe_in(
                 subdir: subdir,
                 rev: rev,
                 nar_hash: nar_hash,
-            use_flake_input: rref.use_flake_input,
+                use_flake_input: rref.use_flake_input,
                 strategy: "node_yarn",
                 builder_label: "pkgs.fetchYarnDeps + yarnConfigHook",
                 native_build_inputs: native_inputs,
@@ -740,6 +816,9 @@ pub fn detect_recipe_in(
                 extra_lines: extra,
                 reasons: reasons,
             }
+        }
+        if node_attr != "nodejs_22" {
+            extra = push(extra, "nodejs = pkgs." + node_attr + ";")
         }
         extra = push(extra, "HUSKY = \"0\";")
         extra = push(extra, "dontNpmBuild = false;")
@@ -766,11 +845,32 @@ pub fn detect_recipe_in(
         }
     }
 
-    // 8. Java Maven (pom.xml — supports both single-module and multi-module repos + Spring Boot fat JARs)
+    // 8. Java Maven (pom.xml — supports both single-module and multi-module repos + Spring Boot fat JARs & WARs)
     if Map.has(has_file, "pom.xml") {
-        extra = push(extra, "mvnParameters = \"-DskipTests\";")
-        extra = push(extra, "installPhase = ''\n    runHook preInstall\n    mkdir -p $out/share/java\n    find . -path '*/target/*.jar' ! -name 'original-*.jar' ! -name '*-sources.jar' ! -name '*-javadoc.jar' -exec cp {} $out/share/java/ \\;\n    runHook postInstall\n  '';")
-        reasons = push(reasons, "pom.xml -> maven.buildMavenPackage (multi-module JAR install + mvnHash auto-healed)")
+        var detected_jdk = 0
+        var in_repo_mvn_settings = ""
+        for t in pc_tokens {
+            if Str.starts_with(t, "jdk:") {
+                let n = parse_java_version_token(Str.substr(t, 4, len(t) - 4))
+                if n > 0 { detected_jdk = n }
+            }
+            if Str.starts_with(t, "maven_settings:") {
+                in_repo_mvn_settings = Str.substr(t, 15, len(t) - 15)
+            }
+        }
+        if detected_jdk > 0 {
+            let jdk_attr = map_jdk_major_to_attr(detected_jdk, true)
+            extra = push(extra, "mvnJdk = pkgs." + jdk_attr + ";")
+            reasons = push(reasons, "detected Java " + Conv.i64_to_str(detected_jdk) + " -> mvnJdk = pkgs." + jdk_attr)
+        }
+        if len(in_repo_mvn_settings) > 0 {
+            extra = push(extra, "mvnParameters = \"-s ./" + in_repo_mvn_settings + " -DskipTests\";")
+            reasons = push(reasons, "in-repo maven settings: " + in_repo_mvn_settings)
+        } else {
+            extra = push(extra, "mvnParameters = \"-DskipTests\";")
+        }
+        extra = push(extra, "installPhase = ''\n    runHook preInstall\n    mkdir -p $out/share/java\n    find . -path '*/target/*' \\( -name '*.jar' -o -name '*.war' \\) ! -name 'original-*.jar' ! -name '*-plain.jar' ! -name '*-sources.jar' ! -name '*-javadoc.jar' ! -name '*-tests.jar' -exec cp {} $out/share/java/ \\;\n    runHook postInstall\n  '';")
+        reasons = push(reasons, "pom.xml -> maven.buildMavenPackage (multi-module JAR/WAR install + mvnHash auto-healed)")
         return ComposeRecipe {
             name: rref.pkg_name,
             version: ver,
@@ -793,19 +893,28 @@ pub fn detect_recipe_in(
         }
     }
 
-    // 9. Java Gradle (build.gradle / build.gradle.kts) with offline mitmCache + Spring Boot / ShadowJar detection
+    // 9. Java Gradle (build.gradle / build.gradle.kts) with offline mitmCache + Spring Boot / ShadowJar / WAR detection
     if Map.has(has_file, "build.gradle") || Map.has(has_file, "build.gradle.kts") {
-        native_inputs = push_unique(native_inputs, "gradle")
-        native_inputs = push_unique(native_inputs, "jdk21")
-        var grad_task = "jar"
+        var detected_jdk = 21
+        var grad_task = "assemble"
         for t in pc_tokens {
+            if Str.starts_with(t, "jdk:") {
+                let n = parse_java_version_token(Str.substr(t, 4, len(t) - 4))
+                if n > 0 { detected_jdk = n }
+            }
             if t == "gradle:bootJar" { grad_task = "bootJar" }
-            if t == "gradle:shadowJar" && grad_task == "jar" { grad_task = "shadowJar" }
+            if t == "gradle:bootWar" { grad_task = "bootWar" }
+            if t == "gradle:shadowJar" && (grad_task == "assemble" || grad_task == "jar") { grad_task = "shadowJar" }
+            if t == "gradle:war" && grad_task == "assemble" { grad_task = "war" }
         }
+        let jdk_attr = map_jdk_major_to_attr(detected_jdk, false)
+        native_inputs = push_unique(native_inputs, "(gradle.override { java = " + jdk_attr + "; javaToolchains = [ " + jdk_attr + " ]; })")
+        native_inputs = push_unique(native_inputs, jdk_attr)
+        extra = push(extra, "__darwinAllowLocalNetworking = true;")
         extra = push(extra, "gradleBuildTask = \"" + grad_task + "\";")
-        extra = push(extra, "gradleFlags = [ \"--no-daemon\" \"-x\" \"test\" \"-Dorg.gradle.java.home=$" + "{pkgs.jdk21}\" ];")
-        extra = push(extra, "installPhase = ''\n    runHook preInstall\n    mkdir -p $out/share/java\n    find . -path '*/build/libs/*.jar' ! -name '*-plain.jar' ! -name '*-sources.jar' ! -name '*-javadoc.jar' -exec cp {} $out/share/java/ \\;\n    runHook postInstall\n  '';")
-        reasons = push(reasons, "build.gradle -> stdenv.mkDerivation (gradle.fetchDeps mitmCache + " + grad_task + ")")
+        extra = push(extra, "gradleFlags = [ \"--no-daemon\" \"-x\" \"test\" \"-Dorg.gradle.java.home=$" + "{pkgs." + jdk_attr + "}\" ];")
+        extra = push(extra, "installPhase = ''\n    runHook preInstall\n    mkdir -p $out/share/java\n    find . -path '*/build/libs/*' \\( -name '*.jar' -o -name '*.war' \\) ! -name '*-plain.jar' ! -name '*-plain.war' ! -name '*-sources.jar' ! -name '*-javadoc.jar' ! -name '*-tests.jar' -exec cp {} $out/share/java/ \\;\n    runHook postInstall\n  '';")
+        reasons = push(reasons, "build.gradle -> stdenv.mkDerivation (gradle.fetchDeps mitmCache + " + grad_task + " + " + jdk_attr + ")")
         return ComposeRecipe {
             name: rref.pkg_name,
             version: ver,
@@ -888,11 +997,13 @@ fn render_pkg_list(items: [str]) -> str {
 
 fn render_src_expr(rec: ComposeRecipe) -> str {
     let h = if len(rec.nar_hash) > 0 { "\"" + rec.nar_hash + "\"" } else { "lib.fakeHash" }
+    let lfs_line = if Str.contains(rec.flake_url, "lfs=1") { "    fetchLFS = true;\n" } else { "" }
     if rec.host == "github" && len(rec.owner) > 0 && len(rec.repo) > 0 {
         return "pkgs.fetchFromGitHub {\n" +
             "    owner = \"" + rec.owner + "\";\n" +
             "    repo = \"" + rec.repo + "\";\n" +
             "    rev = \"" + rec.rev + "\";\n" +
+            lfs_line +
             "    hash = " + h + ";\n" +
             "  }"
     }
@@ -901,12 +1012,14 @@ fn render_src_expr(rec: ComposeRecipe) -> str {
             "    owner = \"" + rec.owner + "\";\n" +
             "    repo = \"" + rec.repo + "\";\n" +
             "    rev = \"" + rec.rev + "\";\n" +
+            lfs_line +
             "    hash = " + h + ";\n" +
             "  }"
     }
     return "pkgs.fetchgit {\n" +
         "    url = \"" + rec.flake_url + "\";\n" +
         "    rev = \"" + rec.rev + "\";\n" +
+        lfs_line +
         "    hash = " + h + ";\n" +
         "  }"
 }
@@ -1104,8 +1217,15 @@ pub fn arch_to_nix_system(arch: str) -> str {
 
 pub fn render_oci_image_spec(spec: OciSpec) -> str {
     var contents: [str] = ["pkg", "pkgs.cacert"]
+    var jre_attr = "pkgs.jre_headless"
+    for ep in spec.extra_pkgs {
+        let t = Str.trim(ep)
+        if Str.starts_with(t, "jdk") || Str.starts_with(t, "jre") || Str.starts_with(t, "temurin") {
+            jre_attr = if Str.starts_with(t, "pkgs.") { t } else { "pkgs." + t }
+        }
+    }
     if spec.is_jar {
-        contents = push_unique(contents, "pkgs.jre_minimal")
+        contents = push_unique(contents, jre_attr)
     }
     if spec.is_static_web {
         contents = push_unique(contents, "pkgs.nginx")
@@ -1121,7 +1241,7 @@ pub fn render_oci_image_spec(spec: OciSpec) -> str {
     let ep_line = if spec.is_static_web && len(spec.static_dir) > 0 {
         "    Entrypoint = [ \"$" + "{pkgs.nginx}/bin/nginx\" \"-g\" \"daemon off;\" \"-c\" \"$" + "{pkgs.writeText \"nginx.conf\" ''pid /tmp/nginx.pid; error_log /dev/stderr; events {} http { access_log /dev/stdout; client_body_temp_path /tmp/body; proxy_temp_path /tmp/proxy; fastcgi_temp_path /tmp/fastcgi; uwsgi_temp_path /tmp/uwsgi; scgi_temp_path /tmp/scgi; include $" + "{pkgs.nginx}/conf/mime.types; server { listen 8080; root $" + "{pkg}/" + spec.static_dir + "; index index.html; location / { try_files \\$uri \\$uri/ /index.html; } } }''}\" ];"
     } else if spec.is_jar && len(spec.jar_rel_path) > 0 {
-        "    Entrypoint = [ \"$" + "{pkgs.jre_minimal}/bin/java\" \"-jar\" \"$" + "{pkg}/" + spec.jar_rel_path + "\" ];"
+        "    Entrypoint = [ \"$" + "{" + jre_attr + "}/bin/java\" \"-jar\" \"$" + "{pkg}/" + spec.jar_rel_path + "\" ];"
     } else {
         let ep = if len(Str.trim(spec.entrypoint_bin)) > 0 { Str.trim(spec.entrypoint_bin) } else { spec.pkg_name }
         let ep_expr = if Str.starts_with(ep, "/") { ep } else { "$" + "{pkg}/bin/" + ep }
@@ -1270,4 +1390,448 @@ pub fn patch_recipe_from_diagnosis(rec: ComposeRecipe, diag: Doc.Diagnosis, fall
     }
 
     return (next, "")
+}
+
+// ============================================================================
+// Pure Polyglot Helpers: Git LFS, JDK/Node/Python Version Detection,
+// CLI/MCP Overrides, SRI->Hex SHA-256, and Gradle deps.json -> Maven PURLs.
+// ============================================================================
+
+pub fn with_lfs_url(url: str) -> str {
+    let u = Str.trim(url)
+    if len(u) == 0 || Str.contains(u, "lfs=1") {
+        return u
+    }
+    return append_query_param(u, "lfs", "1")
+}
+
+fn is_digit_char(ch: str) -> bool {
+    return len(ch) == 1 && Str.contains("0123456789", ch)
+}
+
+// Extract a Java major version integer (e.g. "1.8" -> 8, "17.0.9" -> 17, "temurin-21.0.2" -> 21, "VERSION_1_8" -> 8).
+pub fn parse_java_version_token(raw: str) -> i64 {
+    let s = Str.trim(raw)
+    if len(s) == 0 { return 0 }
+    if Str.contains(s, "$" + "{") { return 0 }
+    // Handle JavaVersion.VERSION_1_8 or JVM_1_8
+    let lo = Str.lower(s)
+    if Str.contains(lo, "version_1_") || Str.contains(lo, "jvm_1_") {
+        let u = Str.find(lo, "_1_")
+        if u >= 0 && u + 3 < len(lo) {
+            let d = Str.substr(lo, u + 3, 1)
+            if is_digit_char(d) { return Str.parse_i64(d) }
+        }
+    }
+    // Scan for first digit run; if it's "1" followed by "." or "_" and another digit run, return the second (1.8 -> 8).
+    var i = 0
+    while i < len(s) {
+        if is_digit_char(Str.substr(s, i, 1)) {
+            var j = i
+            while j < len(s) && is_digit_char(Str.substr(s, j, 1)) { j += 1 }
+            let first = Str.parse_i64(Str.substr(s, i, j - i))
+            if first == 1 && j + 1 < len(s) {
+                let sep = Str.substr(s, j, 1)
+                if (sep == "." || sep == "_") && is_digit_char(Str.substr(s, j + 1, 1)) {
+                    var k = j + 1
+                    while k < len(s) && is_digit_char(Str.substr(s, k, 1)) { k += 1 }
+                    return Str.parse_i64(Str.substr(s, j + 1, k - (j + 1)))
+                }
+            }
+            if first >= 6 && first <= 30 {
+                return first
+            }
+            i = j
+        } else {
+            i += 1
+        }
+    }
+    return 0
+}
+
+// Map Java major version -> nearest active nixpkgs LTS JDK attribute (2026 nixos-unstable).
+pub fn map_jdk_major_to_attr(major: i64, headless: bool) -> str {
+    let suf = if headless { "_headless" } else { "" }
+    if major <= 0 { return "jdk21" + suf }
+    if major <= 8 { return "jdk8" + suf }
+    if major <= 11 { return "jdk11" + suf }
+    if major <= 17 { return "jdk17" + suf }
+    if major <= 21 { return "jdk21" + suf }
+    if major <= 25 { return "jdk25" + suf }
+    return "jdk27" + suf
+}
+
+fn extract_xml_tag(xml: str, tag: str) -> str {
+    let open = "<" + tag + ">"
+    let close = "</" + tag + ">"
+    let a = Str.find(xml, open)
+    if a < 0 { return "" }
+    let start = a + len(open)
+    let rest = Str.substr(xml, start, len(xml) - start)
+    let b = Str.find(rest, close)
+    if b < 0 { return "" }
+    return Str.trim(Str.substr(rest, 0, b))
+}
+
+fn resolve_pom_prop(pom_xml: str, raw: str, depth: i64) -> str {
+    let v = Str.trim(raw)
+    if depth > 3 || !Str.starts_with(v, "$" + "{") || !Str.ends_with(v, "}") {
+        return v
+    }
+    let key = Str.substr(v, 2, len(v) - 3)
+    let next = extract_xml_tag(pom_xml, key)
+    if len(next) == 0 { return v }
+    return resolve_pom_prop(pom_xml, next, depth + 1)
+}
+
+// Detect Java major version from pom.xml across all common Maven synonyms.
+pub fn detect_jdk_from_pom(pom_xml: str) -> i64 {
+    let tags = [
+        "maven.compiler.release",
+        "java.version",
+        "maven.compiler.target",
+        "maven.compiler.source",
+        "jdk.version",
+        "project.java.version",
+        "compiler.version",
+        "java.release",
+        "java.target",
+        "release",
+        "target",
+        "source",
+    ]
+    for tg in tags {
+        let raw = extract_xml_tag(pom_xml, tg)
+        if len(raw) > 0 {
+            let resolved = resolve_pom_prop(pom_xml, raw, 0)
+            let v = parse_java_version_token(resolved)
+            if v > 0 { return v }
+        }
+    }
+    // Spring Boot parent fallback (3.x / 4.x -> Java 17 minimum)
+    if Str.contains(pom_xml, "spring-boot-starter-parent") {
+        let pv = extract_xml_tag(pom_xml, "version")
+        if Str.starts_with(pv, "3.") || Str.starts_with(pv, "4.") {
+            return 17
+        }
+    }
+    return 0
+}
+
+// Detect Java major version from build.gradle / build.gradle.kts + gradle.properties.
+pub fn detect_jdk_from_gradle(gradle_txt: str, props_txt: str) -> i64 {
+    // 1. JavaLanguageVersion.of(N) or jvmToolchain(N)
+    let patterns = ["JavaLanguageVersion.of(", "jvmToolchain(", "options.release.set(", "options.release =", "JavaVersion.VERSION_", "JvmTarget.JVM_", "targetCompatibility", "sourceCompatibility", "jvmTarget"]
+    for pat in patterns {
+        let idx = Str.find(gradle_txt, pat)
+        if idx >= 0 {
+            let rest = Str.substr(gradle_txt, idx, len(gradle_txt) - idx)
+            let nl = Str.find(rest, "\n")
+            let line = if nl > 0 { Str.substr(rest, 0, nl) } else { rest }
+            let v = parse_java_version_token(line)
+            if v > 0 { return v }
+        }
+    }
+    // 2. gradle.properties keys
+    for raw in Str.lines(props_txt) {
+        let t = Str.trim(raw)
+        if len(t) == 0 || Str.starts_with(t, "#") { continue }
+        let eq = Str.find(t, "=")
+        if eq <= 0 { continue }
+        let k = Str.lower(Str.trim(Str.substr(t, 0, eq)))
+        if k == "javaversion" || k == "java.version" || k == "jdkversion" || k == "sourcecompatibility" || k == "targetcompatibility" {
+            let val = Str.trim(Str.substr(t, eq + 1, len(t) - eq - 1))
+            let v = parse_java_version_token(val)
+            if v > 0 { return v }
+        }
+    }
+    return 0
+}
+
+// Detect Java major version from .java-version, .sdkmanrc, or .tool-versions.
+pub fn detect_jdk_from_dotfiles(java_ver: str, sdkmanrc: str, tool_versions: str) -> i64 {
+    if len(Str.trim(java_ver)) > 0 {
+        let v = parse_java_version_token(java_ver)
+        if v > 0 { return v }
+    }
+    for raw in Str.lines(sdkmanrc) {
+        let t = Str.trim(raw)
+        if Str.starts_with(t, "java=") {
+            let v = parse_java_version_token(Str.substr(t, 5, len(t) - 5))
+            if v > 0 { return v }
+        }
+    }
+    for raw in Str.lines(tool_versions) {
+        let t = Str.trim(raw)
+        if Str.starts_with(t, "java ") {
+            let v = parse_java_version_token(Str.substr(t, 5, len(t) - 5))
+            if v > 0 { return v }
+        }
+    }
+    return 0
+}
+
+// Detect preferred Node.js nixpkgs attr from .nvmrc / .node-version / package.json engines.
+pub fn detect_node_attr(nvmrc: str, pkg_json: str) -> str {
+    let raw = if len(Str.trim(nvmrc)) > 0 { nvmrc } else {
+        let idx = Str.find(pkg_json, "\"node\"")
+        if idx >= 0 {
+            let rest = Str.substr(pkg_json, idx, len(pkg_json) - idx)
+            let nl = Str.find(rest, "\n")
+            if nl > 0 { Str.substr(rest, 0, nl) } else { rest }
+        } else { "" }
+    }
+    let v = parse_java_version_token(raw)
+    if v == 18 { return "nodejs_18" }
+    if v == 20 { return "nodejs_20" }
+    if v >= 22 { return "nodejs_22" }
+    return ""
+}
+
+// Detect preferred Python nixpkgs attr from .python-version / pyproject.toml requires-python.
+pub fn detect_python_attr(py_ver: str, pyproject: str) -> str {
+    let src = if len(Str.trim(py_ver)) > 0 { py_ver } else { pyproject }
+    if Str.contains(src, "3.10") { return "python310" }
+    if Str.contains(src, "3.11") { return "python311" }
+    if Str.contains(src, "3.13") { return "python313" }
+    if Str.contains(src, "3.12") { return "python312" }
+    return ""
+}
+
+// Explicit CLI / MCP override flags for polyglot compose customization.
+pub struct ComposeOverrides {
+    jdk: str,          // e.g. "jdk17" or "jdk17_headless"
+    mvn_flags: str,    // e.g. "clean install -DskipTests"
+    gradle_task: str,  // e.g. ":hub-docker:assemble"
+    build_flags: str,  // polyglot escape hatch (cargoBuildFlags, subPackages, cmakeFlags, configureFlags, etc.)
+    lfs: bool,
+}
+
+pub fn empty_overrides() -> ComposeOverrides {
+    return ComposeOverrides { jdk: "", mvn_flags: "", gradle_task: "", build_flags: "", lfs: false }
+}
+
+fn quote_flag_list(raw: str) -> str {
+    var items: [str] = []
+    for tok in Str.split(Str.trim(raw), " ") {
+        let t = Str.trim(tok)
+        if len(t) > 0 {
+            let clean = Str.replace(t, "\"", "")
+            items = push(items, "\"" + clean + "\"")
+        }
+    }
+    return "[ " + Str.join(items, " ") + " ]"
+}
+
+pub fn apply_overrides(rec: ComposeRecipe, ov: ComposeOverrides) -> ComposeRecipe {
+    var next = rec
+    if ov.lfs {
+        next.flake_url = with_lfs_url(next.flake_url)
+        next.reasons = push(next.reasons, "override(lfs=1)")
+    }
+    let jdk = Str.trim(ov.jdk)
+    if len(jdk) > 0 {
+        let clean_jdk = if Str.starts_with(jdk, "pkgs.") { Str.substr(jdk, 5, len(jdk) - 5) } else { jdk }
+        if next.strategy == "java_maven" {
+            next.extra_lines = replace_or_push_line(next.extra_lines, "mvnJdk", "mvnJdk = pkgs." + clean_jdk + ";")
+            next.reasons = push(next.reasons, "override(jdk) -> pkgs." + clean_jdk)
+        } else if next.strategy == "java_gradle" {
+            var filtered_ni: [str] = []
+            for ni in next.native_build_inputs {
+                if !Str.starts_with(ni, "(gradle.override") && !Str.starts_with(ni, "jdk") && ni != "gradle" {
+                    filtered_ni = push(filtered_ni, ni)
+                }
+            }
+            filtered_ni = push(filtered_ni, "(gradle.override { java = " + clean_jdk + "; javaToolchains = [ " + clean_jdk + " ]; })")
+            filtered_ni = push(filtered_ni, clean_jdk)
+            next.native_build_inputs = filtered_ni
+            next.extra_lines = replace_or_push_line(next.extra_lines, "gradleFlags", "gradleFlags = [ \"--no-daemon\" \"-x\" \"test\" \"-Dorg.gradle.java.home=$" + "{pkgs." + clean_jdk + "}\" ];")
+            next.reasons = push(next.reasons, "override(jdk) -> pkgs." + clean_jdk)
+        }
+    }
+    let mflags = Str.trim(ov.mvn_flags)
+    if len(mflags) > 0 && next.strategy == "java_maven" {
+        // Preserve any existing -s settings.xml prefix if present in mvnParameters
+        var settings_prefix = ""
+        for ln in next.extra_lines {
+            if Str.starts_with(ln, "mvnParameters") && Str.contains(ln, "-s ") {
+                let si = Str.find(ln, "-s ")
+                let after = Str.substr(ln, si, len(ln) - si)
+                let dskip = Str.find(after, " -DskipTests")
+                if dskip > 0 {
+                    settings_prefix = Str.substr(after, 0, dskip) + " "
+                }
+            }
+        }
+        next.extra_lines = replace_or_push_line(next.extra_lines, "mvnParameters", "mvnParameters = \"" + settings_prefix + mflags + "\";")
+        next.reasons = push(next.reasons, "override(mvn_flags) -> " + mflags)
+    }
+    let gtask = Str.trim(ov.gradle_task)
+    if len(gtask) > 0 && next.strategy == "java_gradle" {
+        next.extra_lines = replace_or_push_line(next.extra_lines, "gradleBuildTask", "gradleBuildTask = \"" + gtask + "\";")
+        next.reasons = push(next.reasons, "override(gradle_task) -> " + gtask)
+    }
+    let bflags = Str.trim(ov.build_flags)
+    if len(bflags) > 0 {
+        if next.strategy == "rust_cargo" {
+            next.extra_lines = replace_or_push_line(next.extra_lines, "cargoBuildFlags", "cargoBuildFlags = " + quote_flag_list(bflags) + ";")
+        } else if next.strategy == "go_module" {
+            if Str.starts_with(bflags, "-") {
+                next.extra_lines = replace_or_push_line(next.extra_lines, "ldflags", "ldflags = " + quote_flag_list(bflags) + ";")
+            } else {
+                next.extra_lines = replace_or_push_line(next.extra_lines, "subPackages", "subPackages = " + quote_flag_list(bflags) + ";")
+            }
+        } else if next.strategy == "cmake" {
+            next.extra_lines = replace_or_push_line(next.extra_lines, "cmakeFlags", "cmakeFlags = " + quote_flag_list(bflags) + ";")
+        } else if next.strategy == "make_c" {
+            if Str.starts_with(bflags, "--") {
+                next.extra_lines = replace_or_push_line(next.extra_lines, "configureFlags", "configureFlags = " + quote_flag_list(bflags) + ";")
+            } else {
+                next.extra_lines = replace_or_push_line(next.extra_lines, "makeFlags", "makeFlags = [ \"PREFIX=$(out)\" ] ++ " + quote_flag_list(bflags) + ";")
+            }
+        } else if next.strategy == "java_maven" && len(mflags) == 0 {
+            next.extra_lines = replace_or_push_line(next.extra_lines, "mvnParameters", "mvnParameters = \"" + bflags + "\";")
+        } else if next.strategy == "java_gradle" {
+            next.extra_lines = push(next.extra_lines, "gradleFlags = gradleFlags ++ " + quote_flag_list(bflags) + ";")
+        }
+        next.reasons = push(next.reasons, "override(build_flags) -> " + bflags)
+    }
+    return next
+}
+
+// Convert Nix SRI `sha256-<base64>` -> 64-char lowercase hex (required by CycloneDX 1.5 & SLSA v1.0).
+fn b64_char_val(ch: str) -> i64 {
+    let alpha = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    return Str.find(alpha, ch)
+}
+
+fn byte_to_hex(b: i64) -> str {
+    let hex = "0123456789abcdef"
+    let hi = Math.bit_and(Math.ushr(b, 4), 15)
+    let lo = Math.bit_and(b, 15)
+    return Str.substr(hex, hi, 1) + Str.substr(hex, lo, 1)
+}
+
+pub fn sri_sha256_to_hex(sri: str) -> str {
+    let s = Str.trim(sri)
+    if len(s) == 0 { return "" }
+    if !Str.starts_with(s, "sha256-") {
+        return Str.lower(s)
+    }
+    let b64 = Str.substr(s, 7, len(s) - 7)
+    let n = len(b64)
+    var out = ""
+    var i = 0
+    while i + 3 < n {
+        let c0 = Str.substr(b64, i, 1)
+        let c1 = Str.substr(b64, i + 1, 1)
+        let c2 = Str.substr(b64, i + 2, 1)
+        let c3 = Str.substr(b64, i + 3, 1)
+        let v0 = b64_char_val(c0)
+        let v1 = b64_char_val(c1)
+        let v2 = if c2 == "=" { 0 } else { b64_char_val(c2) }
+        let v3 = if c3 == "=" { 0 } else { b64_char_val(c3) }
+        if v0 < 0 || v1 < 0 { return Str.lower(s) }
+        let b0 = Math.bit_or(Math.shl(v0, 2), Math.ushr(v1, 4))
+        out = out + byte_to_hex(b0)
+        if c2 != "=" {
+            let b1 = Math.bit_or(Math.shl(Math.bit_and(v1, 15), 4), Math.ushr(v2, 2))
+            out = out + byte_to_hex(b1)
+        }
+        if c3 != "=" {
+            let b2 = Math.bit_or(Math.shl(Math.bit_and(v2, 3), 6), v3)
+            out = out + byte_to_hex(b2)
+        }
+        i += 4
+    }
+    return out
+}
+
+pub struct MavenDep {
+    group: str,
+    artifact: str,
+    version: str,
+    purl: str,
+    uri: str,
+    sha256_hex: str,
+}
+
+// Parse Nix Gradle mitmCache `nix/<name>-deps.json` into Maven PURLs + lowercase hex SHA-256 digests.
+pub fn parse_gradle_deps_json(deps_json: str) -> [MavenDep] {
+    var out: [MavenDep] = []
+    var seen: Map<str, bool> = Map.new()
+    match Json.parse(deps_json) {
+        Result.Ok(root) => {
+            if Json.kind(root) != "object" { return out }
+            for repo_key in Json.keys(root) {
+                let repo_obj = Json.get(root, repo_key)
+                if Json.kind(repo_obj) != "object" { continue }
+                // Handle both flat `{ "org/.../foo.jar": { "hash": "..." } }` and nested `{ "https://...": { "org/.../foo.jar": { "hash": "..." } } }`
+                if Json.has(repo_obj, "hash") {
+                    let dep = parse_maven_path_entry(repo_key, Json.as_str(Json.get(repo_obj, "hash")))
+                    if len(dep.purl) > 0 && !Map.has(seen, dep.purl) {
+                        seen = Map.set(seen, dep.purl, true)
+                        out = push(out, dep)
+                    }
+                } else {
+                    for rel_path in Json.keys(repo_obj) {
+                        let entry = Json.get(repo_obj, rel_path)
+                        if Json.kind(entry) == "object" && Json.has(entry, "hash") {
+                            let dep = parse_maven_path_entry(rel_path, Json.as_str(Json.get(entry, "hash")))
+                            if len(dep.purl) > 0 && !Map.has(seen, dep.purl) {
+                                seen = Map.set(seen, dep.purl, true)
+                                out = push(out, dep)
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        Result.Err(_) => {},
+    }
+    return out
+}
+
+fn parse_maven_path_entry(rel_path: str, raw_hash: str) -> MavenDep {
+    let empty = MavenDep { group: "", artifact: "", version: "", purl: "", uri: "", sha256_hex: "" }
+    if !Str.ends_with(rel_path, ".jar") && !Str.ends_with(rel_path, ".war") {
+        return empty
+    }
+    let parts = Str.split(rel_path, "/")
+    let n = len(parts)
+    if n < 4 { return empty }
+    let ver = parts[n - 2]
+    let art = parts[n - 3]
+    var gparts: [str] = []
+    var i = 0
+    while i < n - 3 {
+        if len(parts[i]) > 0 { gparts = push(gparts, parts[i]) }
+        i += 1
+    }
+    let grp = Str.join(gparts, ".")
+    if len(grp) == 0 || len(art) == 0 || len(ver) == 0 { return empty }
+    let purl = "pkg:maven/" + grp + "/" + art + "@" + ver
+    return MavenDep {
+        group: grp,
+        artifact: art,
+        version: ver,
+        purl: purl,
+        uri: "maven:" + rel_path,
+        sha256_hex: sri_sha256_to_hex(raw_hash),
+    }
+}
+
+// Filter project-wide RegistryConfig down to only the registries actually wired into a target's derivation file.
+pub fn filter_registries_for_derivation(regs: RegistryConfig, drv_nix: str) -> RegistryConfig {
+    var out = empty_registries()
+    if len(drv_nix) == 0 { return out }
+    if len(regs.goproxy) > 0 && Str.contains(drv_nix, "GOPROXY") { out.goproxy = regs.goproxy }
+    if len(regs.goprivate) > 0 && Str.contains(drv_nix, "GOPRIVATE") { out.goprivate = regs.goprivate }
+    if len(regs.maven) > 0 && Str.contains(drv_nix, regs.maven) { out.maven = regs.maven }
+    if len(regs.maven_settings) > 0 && Str.contains(drv_nix, regs.maven_settings) { out.maven_settings = regs.maven_settings }
+    if len(regs.npm) > 0 && Str.contains(drv_nix, "npm_config_registry") { out.npm = regs.npm }
+    if len(regs.pypi) > 0 && Str.contains(drv_nix, "PIP_INDEX_URL") { out.pypi = regs.pypi }
+    if len(regs.pypi_extra) > 0 && Str.contains(drv_nix, "PIP_EXTRA_INDEX_URL") { out.pypi_extra = regs.pypi_extra }
+    if len(regs.ca_bundle) > 0 && Str.contains(drv_nix, "SSL_CERT_FILE") { out.ca_bundle = regs.ca_bundle }
+    return out
 }

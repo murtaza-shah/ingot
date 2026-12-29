@@ -192,8 +192,26 @@ fn cmd_release_mac!(raw_tag: str, dry_run: bool) -> Result<i64, str> {
     let check_rel = Os.cmd("gh", ["release", "view", tag, "--repo", REPO_SLUG]) |> Os.exec_with!?
     if check_rel.status != 0 {
         let _ = Fs.write_file!(sums_path, merge_sha256sums("", fname, sha))?
+        let notes_path = "${tmp}/release_notes.md"
+        let notes = "## WANix ${tag} — Wrapper Around Nix\n\n" +
+            "Single standalone `wanix` binary (TUI + dynamic compose + OCI image synthesis + SBOM/SLSA + MCP server).\n\n" +
+            "### Install on macOS (Apple Silicon)\n\n" +
+            "```sh\n" +
+            "curl -fL \"https://github.com/${REPO_SLUG}/releases/download/${tag}/wanix-${tag}-macos-arm64.tar.gz\" | tar -xz\n" +
+            "sudo mv wanix /usr/local/bin/wanix\n" +
+            "sudo xattr -d com.apple.quarantine /usr/local/bin/wanix 2>/dev/null || true\n" +
+            "wanix --help\n" +
+            "```\n\n" +
+            "### Install on Linux (x86_64 / arm64)\n\n" +
+            "```sh\n" +
+            "# Replace linux-amd64 with linux-arm64 on ARM Linux\n" +
+            "curl -fL \"https://github.com/${REPO_SLUG}/releases/download/${tag}/wanix-${tag}-linux-amd64.tar.gz\" | tar -xz\n" +
+            "sudo mv wanix /usr/local/bin/wanix\n" +
+            "wanix --help\n" +
+            "```\n"
+        let _ = Fs.write_file!(notes_path, notes)?
         let _ = run_ok!(
-            Os.cmd("gh", ["release", "create", tag, archive, sums_path, "--repo", REPO_SLUG, "--title", "WANix ${tag}", "--generate-notes"]),
+            Os.cmd("gh", ["release", "create", tag, archive, sums_path, "--repo", REPO_SLUG, "--title", "WANix ${tag}", "--notes-file", notes_path, "--generate-notes"]),
             "gh release create"
         )?
         Io.println!("created release ${REPO_SLUG} ${tag} with ${fname} + SHA256SUMS.txt")

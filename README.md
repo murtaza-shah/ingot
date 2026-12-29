@@ -88,15 +88,21 @@ wanix compose <url> \
   [--name <pkg-name>] \
   [--subdir <path/in/monorepo>] \
   [--submodules] \
+  [--lfs] \
+  [--jdk <nixpkgs-jdk-attr>] \
+  [--mvn-flags "<flags>"] \
+  [--gradle-task <task>] \
+  [--build-flags "<any-extra-flags>"] \  # generic framework-agnostic pass-through (Rust, Go, CMake, Make, Maven, Gradle, etc.)
   [--oci] \
   [--max-retries 8] \
   [--dry-run] \
   [--dir D] [--json]
 
-# Wrap any composed package, JAR, or nixpkgs attribute as a minimal OCI image
+# Wrap any composed package, JAR/WAR, or nixpkgs attribute as a minimal OCI image
 wanix oci <pkg> \
   [--arch linux/amd64|linux/arm64] \
   [--entrypoint <cmd>] \
+  [--jar <glob-or-name>] \
   [--port <port>]... \
   [--env KEY=VAL]... \
   [--with <nixpkgs-attr>]... \
@@ -156,18 +162,21 @@ Place a `wanix.toml` file in your project root to route language-ecosystem depen
 
 ```toml
 [registries]
-# Go module proxy (injects GOPROXY into Go derivations)
+# Go module proxy & private module bypass (injects GOPROXY / GOPRIVATE / GONOSUMDB)
 goproxy = "https://artifactory.corp.internal/artifactory/api/go/go-virtual"
+goprivate = "gitlab.corp.internal/*"
 
-# Maven mirror (generates settings.xml with <mirrorOf>*</mirrorOf> and wires mvnParameters)
+# Maven mirror (defaults to <mirrorOf>central</mirrorOf>; or pass your own settings.xml)
 maven = "https://artifactory.corp.internal/artifactory/maven-virtual"
+mirror_of = "central"
+# maven_settings = "ci/settings.xml"
 
-# npm / pnpm / yarn registry (injects npm_config_registry into Node derivations)
+# npm / pnpm / yarn registry (injects npm_config_registry unless in-repo scoped .npmrc is present)
 npm = "https://artifactory.corp.internal/artifactory/api/npm/npm-virtual"
 
-# PyPI index (switches Python builds to FOD wheelhouse mode with PIP_INDEX_URL so
-# internal/audited wheels—even ones absent from nixpkgs—are fetched & hash-locked)
+# PyPI index + optional extra index (switches Python builds to FOD wheelhouse mode)
 pypi = "https://artifactory.corp.internal/artifactory/api/pypi/pypi-virtual/simple"
+# pypi_extra = "https://artifactory.corp.internal/artifactory/api/pypi/internal-wheels/simple"
 
 # Corporate root CA PEM path relative to project root (alias: `ca`)
 # Injects SSL_CERT_FILE and NODE_EXTRA_CA_CERTS into builds and OCI images

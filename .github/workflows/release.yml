@@ -131,13 +131,22 @@ jobs:
             cat > /tmp/release_notes.md <<EOF
           ## WANix ${GITHUB_REF_NAME} — Wrapper Around Nix
 
-          Each archive contains a single standalone \`wanix\` binary.
+          Single standalone \`wanix\` binary (TUI + dynamic compose + OCI image synthesis + SBOM/SLSA + MCP server).
 
-          ### Install
+          ### Install on macOS (Apple Silicon)
 
           \`\`\`sh
-          # Example for macos-arm64 (replace target with linux-amd64 or linux-arm64)
           curl -fL "https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}/wanix-${GITHUB_REF_NAME}-macos-arm64.tar.gz" | tar -xz
+          sudo mv wanix /usr/local/bin/wanix
+          sudo xattr -d com.apple.quarantine /usr/local/bin/wanix 2>/dev/null || true
+          wanix --help
+          \`\`\`
+
+          ### Install on Linux (x86_64 / arm64)
+
+          \`\`\`sh
+          # Replace linux-amd64 with linux-arm64 on ARM Linux
+          curl -fL "https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}/wanix-${GITHUB_REF_NAME}-linux-amd64.tar.gz" | tar -xz
           sudo mv wanix /usr/local/bin/wanix
           wanix --help
           \`\`\`

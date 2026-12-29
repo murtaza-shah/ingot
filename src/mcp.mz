@@ -6,6 +6,7 @@ import std.Str
 import src.cache as Cache
 import src.compose_ops as ComposeOps
 import src.core.catalog as Cat
+import src.core.compose as Comp
 import src.core.doctor as Doc
 import src.core.flake as Flake
 import src.nix_ops as NixOps
@@ -208,14 +209,23 @@ pub fn encode_cyclonedx_json(r: ComposeOps.ProvenanceReport) -> str {
     if len(r.registries.goproxy) > 0 {
         props = push(props, Json.object([Json.entry("name", Json.encode_str("wanix:registry:goproxy")), Json.entry("value", Json.encode_str(r.registries.goproxy))]))
     }
+    if len(r.registries.goprivate) > 0 {
+        props = push(props, Json.object([Json.entry("name", Json.encode_str("wanix:registry:goprivate")), Json.entry("value", Json.encode_str(r.registries.goprivate))]))
+    }
     if len(r.registries.maven) > 0 {
         props = push(props, Json.object([Json.entry("name", Json.encode_str("wanix:registry:maven")), Json.entry("value", Json.encode_str(r.registries.maven))]))
+    }
+    if len(r.registries.maven_settings) > 0 {
+        props = push(props, Json.object([Json.entry("name", Json.encode_str("wanix:registry:maven_settings")), Json.entry("value", Json.encode_str(r.registries.maven_settings))]))
     }
     if len(r.registries.npm) > 0 {
         props = push(props, Json.object([Json.entry("name", Json.encode_str("wanix:registry:npm")), Json.entry("value", Json.encode_str(r.registries.npm))]))
     }
     if len(r.registries.pypi) > 0 {
         props = push(props, Json.object([Json.entry("name", Json.encode_str("wanix:registry:pypi")), Json.entry("value", Json.encode_str(r.registries.pypi))]))
+    }
+    if len(r.registries.pypi_extra) > 0 {
+        props = push(props, Json.object([Json.entry("name", Json.encode_str("wanix:registry:pypi_extra")), Json.entry("value", Json.encode_str(r.registries.pypi_extra))]))
     }
     for s in r.substituters {
         props = push(props, Json.object([Json.entry("name", Json.encode_str("wanix:substituter")), Json.entry("value", Json.encode_str(s))]))
@@ -227,11 +237,12 @@ pub fn encode_cyclonedx_json(r: ComposeOps.ProvenanceReport) -> str {
     var comps: [str] = []
     for it in r.closure {
         let lbl = store_path_label(it.store_path)
+        let hex_hash = Comp.sri_sha256_to_hex(it.nar_hash)
         var hashes: [str] = []
-        if len(it.nar_hash) > 0 {
+        if len(hex_hash) > 0 {
             hashes = push(hashes, Json.object([
                 Json.entry("alg", Json.encode_str("SHA-256")),
-                Json.entry("content", Json.encode_str(it.nar_hash)),
+                Json.entry("content", Json.encode_str(hex_hash)),
             ]))
         }
         comps = push(comps, Json.object([
@@ -243,6 +254,23 @@ pub fn encode_cyclonedx_json(r: ComposeOps.ProvenanceReport) -> str {
                 Json.object([Json.entry("name", Json.encode_str("nix:store_path")), Json.entry("value", Json.encode_str(it.store_path))]),
                 Json.object([Json.entry("name", Json.encode_str("nix:nar_size")), Json.entry("value", Json.encode_str(Conv.i64_to_str(it.nar_size)))]),
             ])),
+        ]))
+    }
+    for md in r.maven_deps {
+        var mhashes: [str] = []
+        if len(md.sha256_hex) > 0 {
+            mhashes = push(mhashes, Json.object([
+                Json.entry("alg", Json.encode_str("SHA-256")),
+                Json.entry("content", Json.encode_str(md.sha256_hex)),
+            ]))
+        }
+        comps = push(comps, Json.object([
+            Json.entry("type", Json.encode_str("library")),
+            Json.entry("group", Json.encode_str(md.group)),
+            Json.entry("name", Json.encode_str(md.artifact)),
+            Json.entry("version", Json.encode_str(md.version)),
+            Json.entry("purl", Json.encode_str(md.purl)),
+            Json.entry("hashes", Json.array(mhashes)),
         ]))
     }
 
@@ -272,7 +300,8 @@ pub fn encode_slsa_json(r: ComposeOps.ProvenanceReport) -> str {
     var deps: [str] = []
     for it in r.closure {
         let lbl = store_path_label(it.store_path)
-        let dig = Json.object([Json.entry("sha256", Json.encode_str(it.nar_hash))])
+        let hex_hash = Comp.sri_sha256_to_hex(it.nar_hash)
+        let dig = Json.object([Json.entry("sha256", Json.encode_str(hex_hash))])
         deps = push(deps, Json.object([
             Json.entry("uri", Json.encode_str("nix:" + it.store_path)),
             Json.entry("digest", dig),
@@ -284,6 +313,20 @@ pub fn encode_slsa_json(r: ComposeOps.ProvenanceReport) -> str {
             ]))
         }
     }
+    for md in r.maven_deps {
+        deps = push(deps, Json.object([
+            Json.entry("uri", Json.encode_str(md.purl)),
+            Json.entry("digest", Json.object([Json.entry("sha256", Json.encode_str(md.sha256_hex))])),
+        ]))
+    }
+    var reg_entries: [Json.Entry] = []
+    if len(r.registries.goproxy) > 0 { reg_entries = push(reg_entries, Json.entry("goproxy", Json.encode_str(r.registries.goproxy))) }
+    if len(r.registries.goprivate) > 0 { reg_entries = push(reg_entries, Json.entry("goprivate", Json.encode_str(r.registries.goprivate))) }
+    if len(r.registries.maven) > 0 { reg_entries = push(reg_entries, Json.entry("maven", Json.encode_str(r.registries.maven))) }
+    if len(r.registries.maven_settings) > 0 { reg_entries = push(reg_entries, Json.entry("maven_settings", Json.encode_str(r.registries.maven_settings))) }
+    if len(r.registries.npm) > 0 { reg_entries = push(reg_entries, Json.entry("npm", Json.encode_str(r.registries.npm))) }
+    if len(r.registries.pypi) > 0 { reg_entries = push(reg_entries, Json.entry("pypi", Json.encode_str(r.registries.pypi))) }
+    if len(r.registries.pypi_extra) > 0 { reg_entries = push(reg_entries, Json.entry("pypi_extra", Json.encode_str(r.registries.pypi_extra))) }
     return Json.object([
         Json.entry("_type", Json.encode_str("https://in-toto.io/Statement/v1")),
         Json.entry("subject", Json.array(subjects)),
@@ -296,12 +339,7 @@ pub fn encode_slsa_json(r: ComposeOps.ProvenanceReport) -> str {
                     Json.entry("source", Json.encode_str(r.source_line)),
                     Json.entry("recipe", Json.encode_str(r.derivation_file)),
                     Json.entry("substituters", json_str_arr(r.substituters)),
-                    Json.entry("registries", Json.object([
-                        Json.entry("goproxy", Json.encode_str(r.registries.goproxy)),
-                        Json.entry("maven", Json.encode_str(r.registries.maven)),
-                        Json.entry("npm", Json.encode_str(r.registries.npm)),
-                        Json.entry("pypi", Json.encode_str(r.registries.pypi)),
-                    ])),
+                    Json.entry("registries", Json.object(reg_entries)),
                 ])),
                 Json.entry("resolvedDependencies", Json.array(deps)),
             ])),
@@ -435,6 +473,11 @@ fn tools_list_json() -> str {
                 Json.entry("subdir", Json.object([Json.entry("type", Json.encode_str("string"))])),
                 Json.entry("oci", Json.object([Json.entry("type", Json.encode_str("boolean"))])),
                 Json.entry("submodules", Json.object([Json.entry("type", Json.encode_str("boolean"))])),
+                Json.entry("lfs", Json.object([Json.entry("type", Json.encode_str("boolean"))])),
+                Json.entry("jdk", Json.object([Json.entry("type", Json.encode_str("string"))])),
+                Json.entry("mvn_flags", Json.object([Json.entry("type", Json.encode_str("string"))])),
+                Json.entry("gradle_task", Json.object([Json.entry("type", Json.encode_str("string"))])),
+                Json.entry("build_flags", Json.object([Json.entry("type", Json.encode_str("string"))])),
                 Json.entry("max_retries", Json.object([Json.entry("type", Json.encode_str("integer"))])),
                 Json.entry("dry_run", Json.object([Json.entry("type", Json.encode_str("boolean"))])),
                 Json.entry("project_dir", Json.object([Json.entry("type", Json.encode_str("string"))])),
@@ -451,6 +494,7 @@ fn tools_list_json() -> str {
                 Json.entry("package", Json.object([Json.entry("type", Json.encode_str("string"))])),
                 Json.entry("arch", Json.object([Json.entry("type", Json.encode_str("string"))])),
                 Json.entry("entrypoint", Json.object([Json.entry("type", Json.encode_str("string"))])),
+                Json.entry("jar", Json.object([Json.entry("type", Json.encode_str("string"))])),
                 Json.entry("ports", Json.object([Json.entry("type", Json.encode_str("array")), Json.entry("items", Json.object([Json.entry("type", Json.encode_str("string"))]))])),
                 Json.entry("envs", Json.object([Json.entry("type", Json.encode_str("array")), Json.entry("items", Json.object([Json.entry("type", Json.encode_str("string"))]))])),
                 Json.entry("extra_pkgs", Json.object([Json.entry("type", Json.encode_str("array")), Json.entry("items", Json.object([Json.entry("type", Json.encode_str("string"))]))])),
@@ -589,9 +633,16 @@ pub fn handle_rpc_line!(default_dir: str, line: str) -> str {
             let sub_s = if Json.has(args, "subdir") { Json.as_str(Json.get(args, "subdir")) } else { "" }
             let want_oci = if Json.has(args, "oci") { Json.as_bool(Json.get(args, "oci")) } else { false }
             let want_submods = if Json.has(args, "submodules") { Json.as_bool(Json.get(args, "submodules")) } else { false }
+            let ov = Comp.ComposeOverrides {
+                jdk: if Json.has(args, "jdk") { Json.as_str(Json.get(args, "jdk")) } else { "" },
+                mvn_flags: if Json.has(args, "mvn_flags") { Json.as_str(Json.get(args, "mvn_flags")) } else { "" },
+                gradle_task: if Json.has(args, "gradle_task") { Json.as_str(Json.get(args, "gradle_task")) } else { "" },
+                build_flags: if Json.has(args, "build_flags") { Json.as_str(Json.get(args, "build_flags")) } else { "" },
+                lfs: if Json.has(args, "lfs") { Json.as_bool(Json.get(args, "lfs")) } else { false },
+            }
             let retries = if Json.has(args, "max_retries") { Json.as_i64(Json.get(args, "max_retries")) } else { 8 }
             let dry = if Json.has(args, "dry_run") { Json.as_bool(Json.get(args, "dry_run")) } else { false }
-            match ComposeOps.compose_repo_full!(dir, url, ref_s, nm_s, sub_s, want_oci, want_submods, retries, dry) {
+            match ComposeOps.compose_repo_opts!(dir, url, ref_s, nm_s, sub_s, want_oci, want_submods, ov, retries, dry, false) {
                 Result.Ok(res) => return rpc_ok(id_raw, tool_res(encode_compose_json(res), res.status == "error")),
                 Result.Err(e) => return rpc_ok(id_raw, tool_res(e, true)),
             }
@@ -600,6 +651,7 @@ pub fn handle_rpc_line!(default_dir: str, line: str) -> str {
             let pkg = Json.as_str(Json.get(args, "package"))
             let arch = if Json.has(args, "arch") { Json.as_str(Json.get(args, "arch")) } else { "" }
             let ep = if Json.has(args, "entrypoint") { Json.as_str(Json.get(args, "entrypoint")) } else { "" }
+            let jar_s = if Json.has(args, "jar") { Json.as_str(Json.get(args, "jar")) } else { "" }
             let dry = if Json.has(args, "dry_run") { Json.as_bool(Json.get(args, "dry_run")) } else { false }
             var ports: [str] = []
             if Json.has(args, "ports") && Json.kind(Json.get(args, "ports")) == "array" {
@@ -616,7 +668,7 @@ pub fn handle_rpc_line!(default_dir: str, line: str) -> str {
                 let xa = Json.get(args, "extra_pkgs")
                 for i in Json.len(xa) { extras = push(extras, Json.as_str(Json.index(xa, i))) }
             }
-            match ComposeOps.compose_oci!(dir, pkg, arch, ep, ports, envs, extras, dry) {
+            match ComposeOps.compose_oci_ext!(dir, pkg, arch, ep, jar_s, ports, envs, extras, dry) {
                 Result.Ok(res) => return rpc_ok(id_raw, tool_res(encode_oci_json(res), false)),
                 Result.Err(e) => return rpc_ok(id_raw, tool_res(e, true)),
             }

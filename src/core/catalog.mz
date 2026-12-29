@@ -56,18 +56,38 @@ pub fn curated_catalog() -> [PkgEntry] {
         mk("clippy", "cargo-clippy clippy-driver", "rust lint", "lang", "Rust linter"),
         mk("rustfmt", "rustfmt cargo-fmt", "rust format", "lang", "Rust code formatter"),
         mk("go", "go gofmt", "golang", "lang", "Go programming language compiler"),
+        mk("go_1_22", "go gofmt", "golang go1.22", "lang", "Go 1.22 programming language compiler"),
+        mk("go_1_23", "go gofmt", "golang go1.23", "lang", "Go 1.23 programming language compiler"),
+        mk("go_1_24", "go gofmt", "golang go1.24", "lang", "Go 1.24 programming language compiler"),
         mk("gopls", "gopls", "go lsp", "lang", "Go language server"),
-        mk("nodejs_22", "node npm npx", "javascript typescript v8", "lang", "Node.js 22 LTS runtime"),
+        mk("nodejs_18", "node npm npx", "javascript typescript v8 node18", "lang", "Node.js 18 runtime"),
+        mk("nodejs_20", "node npm npx", "javascript typescript v8 node20", "lang", "Node.js 20 LTS runtime"),
+        mk("nodejs_22", "node npm npx", "javascript typescript v8 node22", "lang", "Node.js 22 LTS runtime"),
         mk("bun", "bun bunx", "javascript typescript bundler", "lang", "Fast all-in-one JavaScript runtime"),
         mk("deno", "deno", "typescript wasm runtime", "lang", "Secure TypeScript/JS runtime"),
         mk("pnpm", "pnpm pnpx", "node package manager", "lang", "Fast disk-efficient Node package manager"),
         mk("typescript", "tsc tsserver", "ts typecheck", "lang", "TypeScript compiler"),
-        mk("python312", "python python3 pip", "libpython3.12", "lang", "Python 3.12 interpreter"),
+        mk("python310", "python python3 pip", "libpython3.10 python3.10", "lang", "Python 3.10 interpreter"),
+        mk("python311", "python python3 pip", "libpython3.11 python3.11", "lang", "Python 3.11 interpreter"),
+        mk("python312", "python python3 pip", "libpython3.12 python3.12", "lang", "Python 3.12 interpreter"),
+        mk("python313", "python python3 pip", "libpython3.13 python3.13", "lang", "Python 3.13 interpreter"),
         mk("uv", "uv uvx", "python pip venv", "lang", "Ultra-fast Python package & project manager"),
         mk("ruff", "ruff", "python lint format", "lang", "Fast Python linter and formatter"),
         mk("pyright", "pyright pyright-langserver", "python lsp", "lang", "Static type checker for Python"),
         mk("elixir", "elixir iex mix", "beam erlang", "lang", "Elixir functional language on BEAM"),
-        mk("jdk21", "java javac jar", "jvm", "lang", "OpenJDK 21 development kit"),
+        mk("jdk8", "java javac jar", "jvm java8 jdk1.8", "lang", "OpenJDK 8 LTS development kit"),
+        mk("jdk11", "java javac jar", "jvm java11", "lang", "OpenJDK 11 LTS development kit"),
+        mk("jdk17", "java javac jar", "jvm java17", "lang", "OpenJDK 17 LTS development kit"),
+        mk("jdk21", "java javac jar", "jvm java21", "lang", "OpenJDK 21 LTS development kit"),
+        mk("jdk25", "java javac jar", "jvm java25", "lang", "OpenJDK 25 LTS development kit"),
+        mk("jdk8_headless", "java javac jar", "jvm java8 headless", "lang", "OpenJDK 8 LTS headless development kit"),
+        mk("jdk11_headless", "java javac jar", "jvm java11 headless", "lang", "OpenJDK 11 LTS headless development kit"),
+        mk("jdk17_headless", "java javac jar", "jvm java17 headless", "lang", "OpenJDK 17 LTS headless development kit"),
+        mk("jdk21_headless", "java javac jar", "jvm java21 headless", "lang", "OpenJDK 21 LTS headless development kit"),
+        mk("jdk25_headless", "java javac jar", "jvm java25 headless", "lang", "OpenJDK 25 LTS headless development kit"),
+        mk("jre_headless", "java", "jvm jre headless", "lang", "Headless Java Runtime Environment (minimal OCI runtime)"),
+        mk("temurin-bin-17", "java javac jar", "jvm java17 temurin adoptium", "lang", "Eclipse Temurin 17 LTS JDK"),
+        mk("temurin-bin-21", "java javac jar", "jvm java21 temurin adoptium", "lang", "Eclipse Temurin 21 LTS JDK"),
         mk("lua", "lua luac", "liblua lua.h", "lang", "Lua scripting language"),
         mk("ruby", "ruby gem irb", "libruby", "lang", "Ruby interpreter"),
         mk("perl", "perl", "libperl perl", "lang", "Perl programming language interpreter"),
@@ -289,6 +309,9 @@ pub fn search_catalog(brain: Ncm.Brain, entries: [PkgEntry], bank: F32Buf, query
             }
         }
         if best_i >= 0 {
+            if len(qlo) > 0 && reasons[best_i] == "semantic" && best_s < 0.48 {
+                break
+            }
             used = Map.set(used, best_i, true)
             let p = entries[best_i]
             out = push(out, PkgHit {

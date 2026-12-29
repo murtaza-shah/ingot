@@ -6,6 +6,7 @@ import std.Os
 import std.Str
 import src.cache as Cache
 import src.compose_ops as ComposeOps
+import src.core.compose as Comp
 import src.core.doctor as Doc
 import src.nix_ops as NixOps
 import src.mcp as Mcp
@@ -23,8 +24,8 @@ fn print_help!() {
     Io.println!("  wanix teach <query> <attr>                   Teach local SIMD brain a custom alias")
     Io.println!("  wanix add <pkg...> [--dir D]                 Add packages to flake.nix (auto-snapshots)")
     Io.println!("  wanix remove <pkg...> [--dir D]              Remove packages from flake.nix (auto-snapshots)")
-    Io.println!("  wanix compose <url> [--subdir S] [--oci]     Compose & build any Git repo (or subdir/Helm/OCI image)")
-    Io.println!("  wanix oci <pkg> [--arch linux/amd64]         Wrap any composed pkg, JAR, or nixpkgs attr as OCI image")
+    Io.println!("  wanix compose <url> [--subdir S] [--oci] [--jdk J] [--build-flags F]  Compose & build any Git repo")
+    Io.println!("  wanix oci <pkg> [--arch linux/amd64] [--jar glob]                     Wrap pkg/JAR/WAR as OCI image")
     Io.println!("  wanix cache setup <url> [pubkey]             Wire S3/GCS/Artifactory substituter into flake.nix")
     Io.println!("  wanix cache push <dest> [target]             Sign & push Nix closure to S3/GCS/file binary cache")
     Io.println!("  wanix provenance <target> [--format cyclonedx|slsa|json]  Export SBOM / SLSA provenance & Artifactory audit")
@@ -250,7 +251,7 @@ fn main!() {
 
     if cmd == "compose" {
         if len(args) < 3 || Str.starts_with(args[2], "--") {
-            Io.eprintln!("usage: wanix compose <url> [--ref R] [--name N] [--subdir S] [--oci] [--max-retries K] [--dry-run] [--dir D] [--json]")
+            Io.eprintln!("usage: wanix compose <url> [--ref R] [--name N] [--subdir S] [--oci] [--submodules] [--lfs] [--jdk attr] [--mvn-flags F] [--gradle-task T] [--build-flags F] [--max-retries K] [--dry-run] [--dir D] [--json]")
             Os.exit!(1)
         }
         let url = args[2]
@@ -259,19 +260,22 @@ fn main!() {
         let sub_s = flag_val(args, "--subdir", "")
         let want_oci = has_flag(args, "--oci")
         let want_submods = has_flag(args, "--submodules")
+        let ov = Comp.ComposeOverrides {
+            jdk: flag_val(args, "--jdk", ""),
+            mvn_flags: flag_val(args, "--mvn-flags", ""),
+            gradle_task: flag_val(args, "--gradle-task", ""),
+            build_flags: flag_val(args, "--build-flags", ""),
+            lfs: has_flag(args, "--lfs"),
+        }
         let ret_s = flag_val(args, "--max-retries", "8")
-        let retries = if Str.is_i64(ret_s) { Str.parse_i64(ret_s) } else { 4 }
+        let retries = if Str.is_i64(ret_s) { Str.parse_i64(ret_s) } else { 8 }
         let dry_run = has_flag(args, "--dry-run")
-        match ComposeOps.compose_repo_full!(dir, url, ref_s, nm_s, sub_s, want_oci, want_submods, retries, dry_run) {
+        match ComposeOps.compose_repo_opts!(dir, url, ref_s, nm_s, sub_s, want_oci, want_submods, ov, retries, dry_run, !want_json) {
             Result.Ok(res) => {
                 if want_json {
                     Io.println!(Mcp.encode_compose_json(res))
                 } else {
                     Io.println!("wanix compose ${res.name} [${res.strategy} — ${res.builder_label}]:")
-                    for st in res.steps {
-                        let mark = if st.ok { "✓" } else { "✗" }
-                        Io.println!("  ${mark} [${st.stage}] ${st.detail} (${st.ms}ms)")
-                    }
                     if res.status == "ok" {
                         Io.println!("  out:  ${res.out_path}")
                         if len(res.oci_image_path) > 0 {
@@ -295,6 +299,12 @@ fn main!() {
                         if len(res.derivation_path) > 0 {
                             Io.println!("  draft:  ${res.derivation_path} (edit & run `nix build .#${res.name}` or `wanix rollback`)")
                         }
+                        if len(Str.trim(res.stderr_tail)) > 0 {
+                            Io.println!("  stderr:")
+                            for sl in Str.lines(res.stderr_tail) {
+                                Io.println!("    | " + sl)
+                            }
+                        }
                         Os.exit!(1)
                     }
                 }
@@ -309,17 +319,18 @@ fn main!() {
 
     if cmd == "oci" {
         if len(args) < 3 || Str.starts_with(args[2], "--") {
-            Io.eprintln!("usage: wanix oci <pkg> [--arch linux/amd64|linux/arm64] [--entrypoint E] [--port P] [--env K=V] [--with pkg] [--dry-run] [--dir D] [--json]")
+            Io.eprintln!("usage: wanix oci <pkg> [--arch linux/amd64|linux/arm64] [--entrypoint E] [--jar glob] [--port P] [--env K=V] [--with pkg] [--dry-run] [--dir D] [--json]")
             Os.exit!(1)
         }
         let pkg = args[2]
         let arch = flag_val(args, "--arch", "")
         let ep = flag_val(args, "--entrypoint", "")
+        let jar_s = flag_val(args, "--jar", "")
         let ports = flag_vals(args, "--port")
         let envs = flag_vals(args, "--env")
         let withs = flag_vals(args, "--with")
         let dry_run = has_flag(args, "--dry-run")
-        match ComposeOps.compose_oci!(dir, pkg, arch, ep, ports, envs, withs, dry_run) {
+        match ComposeOps.compose_oci_ext!(dir, pkg, arch, ep, jar_s, ports, envs, withs, dry_run) {
             Result.Ok(res) => {
                 if want_json {
                     Io.println!(Mcp.encode_oci_json(res))

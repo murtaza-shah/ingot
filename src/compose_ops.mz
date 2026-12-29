@@ -1,5 +1,6 @@
 import std.Conv
 import std.Fs
+import std.Io
 import std.Json
 import std.Os
 import std.Str
@@ -53,6 +54,7 @@ pub struct ProvenanceReport {
     registries: Comp.RegistryConfig,
     substituters: [str],
     locked_gradle_deps: i64,
+    maven_deps: [Comp.MavenDep],
     total_paths: i64,
     total_bytes: i64,
     closure: [ProvenanceItem],
@@ -84,8 +86,9 @@ pub fn generate_provenance!(project_dir: str, target_in: str) -> Result<Provenan
     let fnix = NixOps.read_flake_nix!(project_dir)
     let subs = if len(fnix) > 0 { Flake.parse_extra_substituters(fnix) } else { [] }
 
-    // Inspect ./nix/<pkg_name>.nix (or base pkg if <pkg>-image) for source metadata
+    // Inspect ./nix/<pkg_name>.nix (or base pkg if <pkg>-image) for source metadata & wired registries
     var drv_file = ""
+    var drv_txt = ""
     var src_line = ""
     var base_name = pkg_name
     if Str.ends_with(base_name, "-image") && len(base_name) > 6 {
@@ -96,6 +99,7 @@ pub fn generate_provenance!(project_dir: str, target_in: str) -> Result<Provenan
         drv_file = "nix/" + base_name + ".nix"
         match Fs.read_file!(cand_nix) {
             Result.Ok(txt) => {
+                drv_txt = txt
                 for ln in Str.lines(txt) {
                     if Str.starts_with(ln, "# Source:") {
                         src_line = Str.trim(Str.substr(ln, 9, len(ln) - 9))
@@ -106,15 +110,21 @@ pub fn generate_provenance!(project_dir: str, target_in: str) -> Result<Provenan
             Result.Err(_) => {},
         }
     }
+    let wired_regs = Comp.filter_registries_for_derivation(regs, drv_txt)
 
-    // Count locked Gradle deps in ./nix/<base_name>-deps.json if present
+    // Parse locked Gradle/Maven deps in ./nix/<base_name>-deps.json if present
+    var maven_deps: [Comp.MavenDep] = []
     var gradle_cnt = 0
     let deps_json = project_dir + "/nix/" + base_name + "-deps.json"
     if Fs.exists!(deps_json) {
         match Fs.read_file!(deps_json) {
             Result.Ok(txt) => {
-                for ln in Str.lines(txt) {
-                    if Str.contains(ln, "\"hash\"") { gradle_cnt += 1 }
+                maven_deps = Comp.parse_gradle_deps_json(txt)
+                gradle_cnt = len(maven_deps)
+                if gradle_cnt == 0 {
+                    for ln in Str.lines(txt) {
+                        if Str.contains(ln, "\"hash\"") { gradle_cnt += 1 }
+                    }
                 }
             },
             Result.Err(_) => {},
@@ -159,9 +169,10 @@ pub fn generate_provenance!(project_dir: str, target_in: str) -> Result<Provenan
         pkg_name: pkg_name,
         source_line: src_line,
         derivation_file: drv_file,
-        registries: regs,
+        registries: wired_regs,
         substituters: subs,
         locked_gradle_deps: gradle_cnt,
+        maven_deps: maven_deps,
         total_paths: len(items),
         total_bytes: total_bytes,
         closure: items,
@@ -294,6 +305,14 @@ pub fn scan_source_tree_in!(store_path: str, subdir_raw: str, rref: Comp.RepoRef
                         },
                         Result.Err(_) => {},
                     }
+                } else if e == "pom.xml" {
+                    match Fs.read_file!(fp) {
+                        Result.Ok(txt) => {
+                            let jv = Comp.detect_jdk_from_pom(txt)
+                            if jv > 0 { pc_tokens = push(pc_tokens, "jdk:" + Conv.i64_to_str(jv)) }
+                        },
+                        Result.Err(_) => {},
+                    }
                 } else if e == "build.gradle" || e == "build.gradle.kts" {
                     match Fs.read_file!(fp) {
                         Result.Ok(txt) => {
@@ -301,9 +320,45 @@ pub fn scan_source_tree_in!(store_path: str, subdir_raw: str, rref: Comp.RepoRef
                             if Str.contains(lo, "org.springframework.boot") || Str.contains(lo, "bootjar") {
                                 pc_tokens = push(pc_tokens, "gradle:bootJar")
                             }
+                            if Str.contains(lo, "bootwar") {
+                                pc_tokens = push(pc_tokens, "gradle:bootWar")
+                            }
+                            if Str.contains(lo, "id(\"war\")") || Str.contains(lo, "id 'war'") || Str.contains(lo, "apply plugin: 'war'") {
+                                pc_tokens = push(pc_tokens, "gradle:war")
+                            }
                             if Str.contains(lo, "shadow") {
                                 pc_tokens = push(pc_tokens, "gradle:shadowJar")
                             }
+                            let gprops = match Fs.read_file!(scan_root + "/gradle.properties") {
+                                Result.Ok(p) => p,
+                                Result.Err(_) => "",
+                            }
+                            let jv = Comp.detect_jdk_from_gradle(txt, gprops)
+                            if jv > 0 { pc_tokens = push(pc_tokens, "jdk:" + Conv.i64_to_str(jv)) }
+                        },
+                        Result.Err(_) => {},
+                    }
+                } else if e == ".npmrc" {
+                    match Fs.read_file!(fp) {
+                        Result.Ok(txt) => {
+                            if Str.contains(txt, ":registry=") {
+                                pc_tokens = push(pc_tokens, "npm:scoped_npmrc")
+                            }
+                        },
+                        Result.Err(_) => {},
+                    }
+                } else if e == "package.json" {
+                    match Fs.read_file!(fp) {
+                        Result.Ok(txt) => {
+                            let nvm = match Fs.read_file!(scan_root + "/.nvmrc") {
+                                Result.Ok(s) => s,
+                                Result.Err(_) => match Fs.read_file!(scan_root + "/.node-version") {
+                                    Result.Ok(s2) => s2,
+                                    Result.Err(_) => "",
+                                },
+                            }
+                            let na = Comp.detect_node_attr(nvm, txt)
+                            if len(na) > 0 { pc_tokens = push(pc_tokens, "node:" + na) }
                         },
                         Result.Err(_) => {},
                     }
@@ -391,6 +446,42 @@ pub fn scan_source_tree_in!(store_path: str, subdir_raw: str, rref: Comp.RepoRef
         }
     }
 
+    // Check dotfiles for JDK version (.java-version, .sdkmanrc, .tool-versions) and in-repo Maven settings
+    let dot_jv = match Fs.read_file!(scan_root + "/.java-version") {
+        Result.Ok(s) => s,
+        Result.Err(_) => match Fs.read_file!(store_path + "/.java-version") {
+            Result.Ok(s2) => s2,
+            Result.Err(_) => "",
+        },
+    }
+    let dot_sdk = match Fs.read_file!(scan_root + "/.sdkmanrc") {
+        Result.Ok(s) => s,
+        Result.Err(_) => match Fs.read_file!(store_path + "/.sdkmanrc") {
+            Result.Ok(s2) => s2,
+            Result.Err(_) => "",
+        },
+    }
+    let dot_tv = match Fs.read_file!(scan_root + "/.tool-versions") {
+        Result.Ok(s) => s,
+        Result.Err(_) => match Fs.read_file!(store_path + "/.tool-versions") {
+            Result.Ok(s2) => s2,
+            Result.Err(_) => "",
+        },
+    }
+    var has_jdk_tok = false
+    for t in pc_tokens {
+        if Str.starts_with(t, "jdk:") { has_jdk_tok = true }
+    }
+    if !has_jdk_tok {
+        let dj = Comp.detect_jdk_from_dotfiles(dot_jv, dot_sdk, dot_tv)
+        if dj > 0 { pc_tokens = push(pc_tokens, "jdk:" + Conv.i64_to_str(dj)) }
+    }
+    if Fs.exists!(scan_root + "/.mvn/settings.xml") {
+        pc_tokens = push(pc_tokens, "maven_settings:.mvn/settings.xml")
+    } else if Fs.exists!(scan_root + "/m2/settings.xml") {
+        pc_tokens = push(pc_tokens, "maven_settings:m2/settings.xml")
+    }
+
     return Comp.detect_recipe_in(rref, subdir, rev, nar_hash, files, headers, pc_tokens)
 }
 
@@ -450,10 +541,36 @@ pub fn write_and_wire!(project_dir: str, rec: Comp.ComposeRecipe) -> Result<str,
     }
 
     let cur = Fs.read_file!(fpath)?
-    let next_flake = Flake.upsert_composed_package_ext(cur, rec.name, rhs_expr, in_name, in_url, non_flake)?
+    if rec.use_flake_input {
+        let reused = Flake.find_input_by_url(cur, in_url)
+        if len(reused) > 0 {
+            in_name = reused
+            rhs_expr = "pkgs.callPackage ./" + rel_drv + " { repoSrc = inputs." + in_name + "; }"
+        }
+    }
+    // Wire into `packages.<name>` ONLY (not `devShells.default`) until the build succeeds so broken drafts never poison `nix develop`!
+    let next_flake = Flake.upsert_composed_package_opts(cur, rec.name, rhs_expr, in_name, in_url, non_flake, false)?
     let _ = Fs.write_file!(fpath, next_flake)?
     ensure_git_intent_to_add!(project_dir, "flake.nix")
     return Result.Ok(rel_drv)
+}
+
+// Promote a verified, successfully built composed package into `devShells.default`.
+pub fn promote_to_devshell!(project_dir: str, pkg_name: str) {
+    let fpath = project_dir + "/flake.nix"
+    match Fs.read_file!(fpath) {
+        Result.Ok(cur) => {
+            let dev_ref = "self.packages.$" + "{pkgs.stdenv.hostPlatform.system}." + pkg_name
+            match Flake.add_flake_packages(cur, [dev_ref]) {
+                Result.Ok(res) => {
+                    let _ = Fs.write_file!(fpath, res.0)
+                    ensure_git_intent_to_add!(project_dir, "flake.nix")
+                },
+                Result.Err(_) => {},
+            }
+        },
+        Result.Err(_) => {},
+    }
 }
 
 // Rewrite `./nix/<name>.nix` after a recipe heal step.
@@ -545,16 +662,101 @@ fn detect_entrypoint_bin!(out_path: str, fallback: str) -> str {
     }
 }
 
+// Inspect `./nix/<clean_name>.nix` to detect whether it's a Java Maven/Gradle derivation and extract any JDK attr.
+fn inspect_java_derivation!(project_dir: str, clean_name: str) -> (bool, str) {
+    let p = project_dir + "/nix/" + clean_name + ".nix"
+    if !Fs.exists!(p) { return (false, "") }
+    match Fs.read_file!(p) {
+        Result.Ok(txt) => {
+            let is_java = Str.contains(txt, "buildMavenPackage") || Str.contains(txt, "gradle.fetchDeps") || Str.contains(txt, "gradleBuildTask") || Str.contains(txt, "java_maven") || Str.contains(txt, "java_gradle")
+            if !is_java { return (false, "") }
+            // Prefer matching headless JDK if derivation specifies jdk8/jdk11/jdk17/jdk21/jdk25
+            if Str.contains(txt, "jdk8") { return (true, "jdk8_headless") }
+            if Str.contains(txt, "jdk11") { return (true, "jdk11_headless") }
+            if Str.contains(txt, "jdk17") { return (true, "jdk17_headless") }
+            if Str.contains(txt, "jdk25") { return (true, "jdk25_headless") }
+            if Str.contains(txt, "jdk21") { return (true, "jdk21_headless") }
+            return (true, "jre_headless")
+        },
+        Result.Err(_) => return (false, ""),
+    }
+}
+
+fn matches_jar_filter(filename: str, filter: str) -> bool {
+    let f = Str.trim(filter)
+    if len(f) == 0 { return true }
+    let flo = Str.lower(filename)
+    let q = Str.lower(Str.replace(f, "*", ""))
+    if len(q) == 0 { return true }
+    return Str.contains(flo, q)
+}
+
+fn detect_jar_rel_path!(out_path: str, jar_filter: str) -> str {
+    let jdir = out_path + "/share/java"
+    if !Fs.is_dir!(jdir) { return "" }
+    match Fs.read_dir!(jdir) {
+        Result.Ok(entries) => {
+            var preferred = ""
+            var normal = ""
+            var fallback = ""
+            for e in entries {
+                if !Str.ends_with(e, ".jar") && !Str.ends_with(e, ".war") { continue }
+                if !matches_jar_filter(e, jar_filter) { continue }
+                if Str.contains(e, "-sources.jar") || Str.contains(e, "-javadoc.jar") || Str.contains(e, "-examples.jar") || Str.contains(e, "-tests.jar") || Str.contains(e, "-plain.jar") || Str.contains(e, "-plain.war") || Str.starts_with(e, "original-") {
+                    if len(fallback) == 0 { fallback = "share/java/" + e }
+                    continue
+                }
+                // If user passed an explicit --jar filter, first non-auxiliary match wins immediately
+                if len(Str.trim(jar_filter)) > 0 {
+                    return "share/java/" + e
+                }
+                if Str.contains(e, "-all.jar") || Str.contains(e, "-fat.jar") || Str.contains(e, "-shaded.jar") || Str.contains(e, "-with-dependencies.jar") || Str.ends_with(e, ".war") {
+                    if len(preferred) == 0 { preferred = "share/java/" + e }
+                } else {
+                    if len(normal) == 0 { normal = "share/java/" + e }
+                }
+            }
+            if len(preferred) > 0 { return preferred }
+            if len(normal) > 0 { return normal }
+            return fallback
+        },
+        Result.Err(_) => return "",
+    }
+}
+
 // Write `./nix/<name>-image.nix`, wire `<name>-image` into `flake.nix`, and build the OCI image.
 pub fn build_oci_image!(project_dir: str, pkg_name: str, version: str, out_path: str) -> Result<(str, i64), str> {
-    let ep = detect_entrypoint_bin!(out_path, pkg_name)
+    let java_info = inspect_java_derivation!(project_dir, pkg_name)
+    let jar_rel = detect_jar_rel_path!(out_path, "")
+    let is_jar = java_info.0 || len(jar_rel) > 0
+    let ep = if is_jar { "" } else { detect_entrypoint_bin!(out_path, pkg_name) }
+    var extra_pkgs: [str] = []
+    if is_jar && len(java_info.1) > 0 {
+        extra_pkgs = push(extra_pkgs, java_info.1)
+    }
+    let regs = load_project_registries!(project_dir)
     let img_name = pkg_name + "-image"
     let rel_img = "nix/" + img_name + ".nix"
     let nix_dir = project_dir + "/nix"
     if !Fs.is_dir!(nix_dir) {
         let _ = Fs.mkdir_all!(nix_dir)?
     }
-    let img_nix = Comp.render_oci_image_nix(pkg_name, version, ep)
+    let img_nix = Comp.render_oci_image_spec(Comp.OciSpec {
+        pkg_name: pkg_name,
+        image_name: pkg_name,
+        tag: version,
+        arch: "",
+        is_jar: is_jar,
+        is_static_web: false,
+        entrypoint_bin: ep,
+        jar_rel_path: if len(jar_rel) > 0 { jar_rel } else if is_jar { "share/java/" + pkg_name + ".jar" } else { "" },
+        static_dir: "",
+        ports: [],
+        envs: [],
+        extra_pkgs: extra_pkgs,
+        ca_bundle: regs.ca_bundle,
+        from_nixpkgs: false,
+    })
     let _ = Fs.write_file!(project_dir + "/" + rel_img, img_nix)?
     ensure_git_intent_to_add!(project_dir, rel_img)
 
@@ -587,26 +789,6 @@ pub struct OciResult {
     note: str,
 }
 
-fn detect_jar_rel_path!(out_path: str) -> str {
-    let jdir = out_path + "/share/java"
-    if !Fs.is_dir!(jdir) { return "" }
-    match Fs.read_dir!(jdir) {
-        Result.Ok(entries) => {
-            var fallback = ""
-            for e in entries {
-                if Str.ends_with(e, ".jar") {
-                    if !Str.contains(e, "-sources.jar") && !Str.contains(e, "-javadoc.jar") && !Str.contains(e, "-examples.jar") {
-                        return "share/java/" + e
-                    }
-                    if len(fallback) == 0 { fallback = "share/java/" + e }
-                }
-            }
-            return fallback
-        },
-        Result.Err(_) => return "",
-    }
-}
-
 fn build_target_once!(project_dir: str, flake_target: str) -> Result<(bool, str, str, i64), str> {
     let t0 = Time.now_ms!()
     let spec = Os.cmd("nix", ["build", flake_target, "--no-link", "--print-out-paths"]) |> Os.with_cwd(project_dir)
@@ -620,12 +802,26 @@ fn build_target_once!(project_dir: str, flake_target: str) -> Result<(bool, str,
     return Result.Ok((false, "", out.stderr + "\n" + out.stdout, elapsed))
 }
 
-// Wrap ANY composed package, Java JAR, or plain nixpkgs attr (e.g. `nginx`) into a layered OCI image.
+// Wrap ANY composed package, Java JAR/WAR, or plain nixpkgs attr (e.g. `nginx`) into a layered OCI image.
 pub fn compose_oci!(
     project_dir: str,
     raw_pkg: str,
     arch: str,
     entrypoint_override: str,
+    ports: [str],
+    envs: [str],
+    extra_pkgs: [str],
+    dry_run: bool
+) -> Result<OciResult, str> {
+    return compose_oci_ext!(project_dir, raw_pkg, arch, entrypoint_override, "", ports, envs, extra_pkgs, dry_run)
+}
+
+pub fn compose_oci_ext!(
+    project_dir: str,
+    raw_pkg: str,
+    arch: str,
+    entrypoint_override: str,
+    jar_filter: str,
     ports: [str],
     envs: [str],
     extra_pkgs: [str],
@@ -648,32 +844,54 @@ pub fn compose_oci!(
     let is_composed = Fs.exists!(project_dir + "/nix/" + clean_name + ".nix") || Str.contains(cur_flake, clean_name + " =")
     let from_nixpkgs = !is_composed
 
-    // Inspect local build output if available to auto-detect JAR vs static web (dist/build) vs binary entrypoint
-    var is_jar = false
+    // Inspect nix/<pkg>.nix first (works even in --dry-run or before $out is realized) AND realized output!
+    let java_info = if is_composed { inspect_java_derivation!(project_dir, clean_name) } else { (false, "") }
+    var is_jar = java_info.0 || len(Str.trim(jar_filter)) > 0
     var jar_rel = ""
     var is_static = false
     var static_dir = ""
     var ep_bin = Str.trim(entrypoint_override)
+    var eff_extra_pkgs = extra_pkgs
+
     if !dry_run && is_composed && len(ep_bin) == 0 {
         match build_once!(project_dir, clean_name) {
             Result.Ok(br) => {
                 if br.0 && len(br.1) > 0 {
-                    let jr = detect_jar_rel_path!(br.1)
-                    if len(jr) > 0 && !Fs.is_dir!(br.1 + "/bin") {
+                    let jr = detect_jar_rel_path!(br.1, jar_filter)
+                    if len(jr) > 0 {
                         is_jar = true
                         jar_rel = jr
-                    } else if !Fs.is_dir!(br.1 + "/bin") && Fs.is_dir!(br.1 + "/dist") {
+                    } else if !is_jar && !Fs.is_dir!(br.1 + "/bin") && Fs.is_dir!(br.1 + "/dist") {
                         is_static = true
                         static_dir = "dist"
-                    } else if !Fs.is_dir!(br.1 + "/bin") && Fs.is_dir!(br.1 + "/build") {
+                    } else if !is_jar && !Fs.is_dir!(br.1 + "/bin") && Fs.is_dir!(br.1 + "/build") {
                         is_static = true
                         static_dir = "build"
-                    } else {
+                    } else if !is_jar {
                         ep_bin = detect_entrypoint_bin!(br.1, clean_name)
                     }
                 }
             },
             Result.Err(_) => {},
+        }
+    }
+    if is_jar && len(jar_rel) == 0 {
+        let jf = Str.trim(jar_filter)
+        jar_rel = if len(jf) > 0 {
+            if Str.starts_with(jf, "share/") { jf } else { "share/java/" + jf }
+        } else {
+            "share/java/" + clean_name + ".jar"
+        }
+    }
+    if is_jar && len(java_info.1) > 0 {
+        var has_jre = false
+        for ep in eff_extra_pkgs {
+            if Str.starts_with(ep, "jdk") || Str.starts_with(ep, "jre") || Str.starts_with(ep, "temurin") {
+                has_jre = true
+            }
+        }
+        if !has_jre {
+            eff_extra_pkgs = push(eff_extra_pkgs, java_info.1)
         }
     }
     if len(ep_bin) == 0 && !is_jar && !is_static {
@@ -693,7 +911,7 @@ pub fn compose_oci!(
         static_dir: static_dir,
         ports: ports,
         envs: envs,
-        extra_pkgs: extra_pkgs,
+        extra_pkgs: eff_extra_pkgs,
         ca_bundle: regs.ca_bundle,
         from_nixpkgs: from_nixpkgs,
     }
@@ -805,6 +1023,31 @@ pub fn compose_repo_ext!(
     return compose_repo_full!(project_dir, raw_url, ref_override, name_override, subdir_raw, want_oci, false, max_retries, dry_run)
 }
 
+fn log_progress!(emit: bool, msg: str) {
+    if emit {
+        Io.eprintln!(msg)
+    }
+}
+
+fn has_git_lfs!(store_path: str, subdir: str) -> bool {
+    let paths = if len(subdir) > 0 {
+        [store_path + "/.gitattributes", store_path + "/" + subdir + "/.gitattributes"]
+    } else {
+        [store_path + "/.gitattributes"]
+    }
+    for p in paths {
+        if Fs.exists!(p) {
+            match Fs.read_file!(p) {
+                Result.Ok(txt) => {
+                    if Str.contains(txt, "filter=lfs") { return true }
+                },
+                Result.Err(_) => {},
+            }
+        }
+    }
+    return false
+}
+
 pub fn compose_repo_full!(
     project_dir: str,
     raw_url: str,
@@ -816,6 +1059,22 @@ pub fn compose_repo_full!(
     max_retries: i64,
     dry_run: bool
 ) -> Result<ComposeResult, str> {
+    return compose_repo_opts!(project_dir, raw_url, ref_override, name_override, subdir_raw, want_oci, submodules, Comp.empty_overrides(), max_retries, dry_run, false)
+}
+
+pub fn compose_repo_opts!(
+    project_dir: str,
+    raw_url: str,
+    ref_override: str,
+    name_override: str,
+    subdir_raw: str,
+    want_oci: bool,
+    submodules: bool,
+    overrides: Comp.ComposeOverrides,
+    max_retries: i64,
+    dry_run: bool,
+    emit_progress: bool
+) -> Result<ComposeResult, str> {
     let subdir = Comp.clean_subdir(subdir_raw)
     let eff_name = if len(Str.trim(name_override)) > 0 {
         name_override
@@ -824,24 +1083,41 @@ pub fn compose_repo_full!(
     } else {
         ""
     }
-    let rref = Comp.parse_repo_url_ext(raw_url, ref_override, eff_name, submodules)?
+    var rref = Comp.parse_repo_url_ext(raw_url, ref_override, eff_name, submodules)?
+    if overrides.lfs {
+        rref.flake_url = Comp.with_lfs_url(rref.flake_url)
+    }
     var steps: [ComposeStep] = []
     var heals: [str] = []
 
-    // 1. Prefetch
-    let pf = prefetch_repo!(rref)?
-    let rev = pf.0
-    let nar_hash = pf.1
-    let store_path = pf.2
+    // 1. Prefetch (with live progress)
+    log_progress!(emit_progress, "· [prefetch] fetching " + rref.flake_url + " ...")
+    var pf = prefetch_repo!(rref)?
+    var rev = pf.0
+    var nar_hash = pf.1
+    var store_path = pf.2
+
+    // Auto-detect Git LFS via .gitattributes and re-prefetch with ?lfs=1 if needed
+    if !Str.contains(rref.flake_url, "lfs=1") && has_git_lfs!(store_path, subdir) {
+        rref.flake_url = Comp.with_lfs_url(rref.flake_url)
+        log_progress!(emit_progress, "· [prefetch] detected Git LFS (.gitattributes filter=lfs); re-fetching with ?lfs=1 ...")
+        pf = prefetch_repo!(rref)?
+        rev = pf.0
+        nar_hash = pf.1
+        store_path = pf.2
+    }
+
     let short_rev = if len(rev) > 8 { Str.substr(rev, 0, 8) } else { rev }
+    let pf_detail = rref.flake_url + " @ " + short_rev
     steps = push(steps, ComposeStep {
         stage: "prefetch",
         ok: true,
         ms: pf.3,
-        detail: rref.flake_url + " @ " + short_rev,
+        detail: pf_detail,
     })
+    log_progress!(emit_progress, "✓ [prefetch] " + pf_detail + " (" + Conv.i64_to_str(pf.3) + "ms)")
 
-    // 2. Deep scan (at repo root or --subdir) + apply corporate registries from wanix.toml if present
+    // 2. Deep scan (at repo root or --subdir) + apply corporate registries & explicit CLI/MCP overrides
     let t_scan = Time.now_ms!()
     if len(subdir) > 0 && !Fs.is_dir!(store_path + "/" + subdir) {
         return Result.Err("subdir not found in repository: " + subdir)
@@ -849,12 +1125,16 @@ pub fn compose_repo_full!(
     var rec = scan_source_tree_in!(store_path, subdir, rref, rev, nar_hash)
     let regs = load_project_registries!(project_dir)
     rec = Comp.apply_registries(rec, regs)
+    rec = Comp.apply_overrides(rec, overrides)
+    let scan_ms = Time.now_ms!() - t_scan
+    let scan_detail = rec.strategy + " (" + rec.builder_label + ")" + (if len(subdir) > 0 { " [" + subdir + "]" } else { "" })
     steps = push(steps, ComposeStep {
         stage: "scan",
         ok: true,
-        ms: Time.now_ms!() - t_scan,
-        detail: rec.strategy + " (" + rec.builder_label + ")" + (if len(subdir) > 0 { " [" + subdir + "]" } else { "" }),
+        ms: scan_ms,
+        detail: scan_detail,
     })
+    log_progress!(emit_progress, "✓ [scan] " + scan_detail + " (" + Conv.i64_to_str(scan_ms) + "ms)")
 
     let drv_nix = if rec.strategy == "flake_passthrough" { "" } else { Comp.render_derivation_nix(rec) }
     if dry_run {
@@ -878,18 +1158,22 @@ pub fn compose_repo_full!(
         })
     }
 
-    // 3. Write & wire flake.nix
+    // 3. Write & wire flake.nix (into packages.<name> only; promoted to devShells.default on build success)
     let t_wire = Time.now_ms!()
     let rel_drv = write_and_wire!(project_dir, rec)?
+    let wire_ms = Time.now_ms!() - t_wire
+    let wire_detail = if len(rel_drv) > 0 { "wrote " + rel_drv + " & wired flake.nix" } else { "wired flake input " + rec.name }
     steps = push(steps, ComposeStep {
         stage: "synthesize",
         ok: true,
-        ms: Time.now_ms!() - t_wire,
-        detail: if len(rel_drv) > 0 { "wrote " + rel_drv + " & wired flake.nix" } else { "wired flake input " + rec.name },
+        ms: wire_ms,
+        detail: wire_detail,
     })
+    log_progress!(emit_progress, "✓ [synthesize] " + wire_detail + " (" + Conv.i64_to_str(wire_ms) + "ms)")
 
     // 3b. For Gradle mitmCache, run the one-shot updateScript to lock ./nix/<name>-deps.json
     if rec.strategy == "java_gradle" {
+        log_progress!(emit_progress, "· [gradle-deps] locking mitmCache into nix/" + rec.name + "-deps.json ...")
         match update_gradle_mitm_cache!(project_dir, rec.name) {
             Result.Ok(ur) => {
                 steps = push(steps, ComposeStep {
@@ -898,6 +1182,8 @@ pub fn compose_repo_full!(
                     ms: ur.2,
                     detail: ur.1,
                 })
+                let mk = if ur.0 { "✓" } else { "✗" }
+                log_progress!(emit_progress, mk + " [gradle-deps] " + ur.1 + " (" + Conv.i64_to_str(ur.2) + "ms)")
             },
             Result.Err(e) => {
                 steps = push(steps, ComposeStep {
@@ -906,6 +1192,7 @@ pub fn compose_repo_full!(
                     ms: 0,
                     detail: e,
                 })
+                log_progress!(emit_progress, "✗ [gradle-deps] " + e)
             },
         }
     }
@@ -919,16 +1206,21 @@ pub fn compose_repo_full!(
 
     while attempt < limit {
         attempt += 1
+        let bstage = "build#" + Conv.i64_to_str(attempt)
+        log_progress!(emit_progress, "· [" + bstage + "] building .#" + rec.name + " ...")
         let bres = build_once!(project_dir, rec.name)?
         if bres.0 {
             steps = push(steps, ComposeStep {
-                stage: "build#" + Conv.i64_to_str(attempt),
+                stage: bstage,
                 ok: true,
                 ms: bres.3,
                 detail: bres.1,
             })
+            log_progress!(emit_progress, "✓ [" + bstage + "] " + bres.1 + " (" + Conv.i64_to_str(bres.3) + "ms)")
+            promote_to_devshell!(project_dir, rec.name)
             var oci_out = ""
             if want_oci && rec.strategy != "helm_chart" {
+                log_progress!(emit_progress, "· [oci-image] building .#" + rec.name + "-image ...")
                 match build_oci_image!(project_dir, rec.name, rec.version, bres.1) {
                     Result.Ok(ores) => {
                         oci_out = ores.0
@@ -938,6 +1230,7 @@ pub fn compose_repo_full!(
                             ms: ores.1,
                             detail: ores.0,
                         })
+                        log_progress!(emit_progress, "✓ [oci-image] " + ores.0 + " (" + Conv.i64_to_str(ores.1) + "ms)")
                     },
                     Result.Err(oe) => {
                         steps = push(steps, ComposeStep {
@@ -946,6 +1239,7 @@ pub fn compose_repo_full!(
                             ms: 0,
                             detail: oe,
                         })
+                        log_progress!(emit_progress, "✗ [oci-image] " + oe)
                     },
                 }
             }
@@ -972,18 +1266,21 @@ pub fn compose_repo_full!(
         last_err = bres.2
         last_diag = Doc.diagnose_error(last_err)
         steps = push(steps, ComposeStep {
-            stage: "build#" + Conv.i64_to_str(attempt),
+            stage: bstage,
             ok: false,
             ms: bres.3,
             detail: last_diag.title,
         })
+        log_progress!(emit_progress, "✗ [" + bstage + "] " + last_diag.title + " (" + Conv.i64_to_str(bres.3) + "ms)")
 
         // Handle untracked file automatically
         if last_diag.kind == "untracked_file" && len(last_diag.untracked_path) > 0 {
             ensure_git_intent_to_add!(project_dir, last_diag.untracked_path)
             let note = "attempt " + Conv.i64_to_str(attempt) + ": git add -N " + last_diag.untracked_path
             heals = push(heals, note)
-            steps = push(steps, ComposeStep { stage: "heal#" + Conv.i64_to_str(attempt), ok: true, ms: 0, detail: note })
+            let hstage = "heal#" + Conv.i64_to_str(attempt)
+            steps = push(steps, ComposeStep { stage: hstage, ok: true, ms: 0, detail: note })
+            log_progress!(emit_progress, "✓ [" + hstage + "] " + note)
             continue
         }
 
@@ -1000,7 +1297,9 @@ pub fn compose_repo_full!(
         cur_nix = rewrite_derivation!(project_dir, rec)?
         let note = "attempt " + Conv.i64_to_str(attempt) + ": " + patched.1
         heals = push(heals, note)
-        steps = push(steps, ComposeStep { stage: "heal#" + Conv.i64_to_str(attempt), ok: true, ms: 0, detail: patched.1 })
+        let hstage = "heal#" + Conv.i64_to_str(attempt)
+        steps = push(steps, ComposeStep { stage: hstage, ok: true, ms: 0, detail: patched.1 })
+        log_progress!(emit_progress, "✓ [" + hstage + "] " + patched.1)
 
         // Teach the local SIMD brain when we resolved a missing header/lib/bin!
         if (last_diag.kind == "missing_header" || last_diag.kind == "missing_lib" || last_diag.kind == "missing_bin") && len(last_diag.suggested_pkgs) > 0 {
