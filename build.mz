@@ -3,11 +3,11 @@ import std.Io
 import std.Os
 import std.Str
 
-// WANix build & release automation (mirrors maza's hybrid CI + local MacBook release pattern).
+// Ingot build & release automation (mirrors maza's hybrid CI + local MacBook release pattern).
 // Usage: maza run build.mz -- <command> [args]
 
 const MAZA_TOML_PATH: str = "maza.toml"
-const REPO_SLUG: str = "murtaza-shah/wanix"
+const REPO_SLUG: str = "murtaza-shah/ingot"
 
 fn normalize_version(raw: str) -> Result<str, str> {
     var s = Str.trim(raw)
@@ -46,7 +46,7 @@ fn read_manifest_version(toml: str) -> Result<str, str> {
 }
 
 expect {
-    match read_manifest_version("name = \"wanix\"\nversion = \"0.1.0\"\n") {
+    match read_manifest_version("name = \"ingot\"\nversion = \"0.1.0\"\n") {
         Result.Ok(v) => v == "0.1.0",
         Result.Err(_) => false,
     }
@@ -71,7 +71,7 @@ fn patch_maza_toml(toml: str, ver: str) -> Result<str, str> {
 }
 
 expect {
-    match patch_maza_toml("name = \"wanix\"\nversion = \"0.1.0\"\n", "0.2.0") {
+    match patch_maza_toml("name = \"ingot\"\nversion = \"0.1.0\"\n", "0.2.0") {
         Result.Ok(s) => Str.contains(s, "version = \"0.2.0\""),
         Result.Err(_) => false,
     }
@@ -99,8 +99,8 @@ fn merge_sha256sums(existing: str, filename: str, digest: str) -> str {
 }
 
 expect {
-    let m = merge_sha256sums("aaa  wanix-v0.1.0-linux-amd64.tar.gz\n", "wanix-v0.1.0-macos-arm64.tar.gz", "bbb")
-    Str.contains(m, "aaa  wanix-v0.1.0-linux-amd64.tar.gz") && Str.contains(m, "bbb  wanix-v0.1.0-macos-arm64.tar.gz")
+    let m = merge_sha256sums("aaa  ingot-v0.1.0-linux-amd64.tar.gz\n", "ingot-v0.1.0-macos-arm64.tar.gz", "bbb")
+    Str.contains(m, "aaa  ingot-v0.1.0-linux-amd64.tar.gz") && Str.contains(m, "bbb  ingot-v0.1.0-macos-arm64.tar.gz")
 }
 
 fn run_ok!(spec: Os.ExecSpec, label: str) -> Result<Os.ExecOutput, str> {
@@ -123,9 +123,9 @@ fn cmd_build!() -> Result<i64, str> {
 
 fn cmd_test!() -> Result<i64, str> {
     let cwd = Os.cwd!()
-    let rc = Os.cmd("maza", ["test", "tests/wanix_test.mz"]) |> Os.with_cwd(cwd) |> Os.exec_interactive_with!?
+    let rc = Os.cmd("maza", ["test", "tests/ingot_test.mz"]) |> Os.with_cwd(cwd) |> Os.exec_interactive_with!?
     if rc != 0 {
-        return Result.Err("wanix test suite failed (exit ${rc})")
+        return Result.Err("ingot test suite failed (exit ${rc})")
     }
     return Result.Ok(0)
 }
@@ -136,7 +136,7 @@ fn cmd_bump!(raw_tag: str) -> Result<i64, str> {
     let cur = Fs.read_file!(MAZA_TOML_PATH)?
     let next = patch_maza_toml(cur, ver)?
     let _ = Fs.write_file!(MAZA_TOML_PATH, next)?
-    Io.println!("bumped wanix to ${tag} (${MAZA_TOML_PATH})")
+    Io.println!("bumped ingot to ${tag} (${MAZA_TOML_PATH})")
     return Result.Ok(0)
 }
 
@@ -171,14 +171,14 @@ fn cmd_release_mac!(raw_tag: str, dry_run: bool) -> Result<i64, str> {
     // 1. Verify tests + build optimized release binary locally
     let _ = cmd_test!()?
     let _ = cmd_build!()?
-    let _ = run_ok!(Os.cmd("./bin/wanix", ["--help"]) |> Os.with_cwd(cwd), "smoke test bin/wanix")?
+    let _ = run_ok!(Os.cmd("./bin/ingot", ["--help"]) |> Os.with_cwd(cwd), "smoke test bin/ingot")?
 
     // 2. Package tarball & compute SHA-256
-    let tmp = Fs.temp_dir!("wanix-mac-rel-")?
+    let tmp = Fs.temp_dir!("ingot-mac-rel-")?
     defer { let _ = Fs.remove_all!(tmp) }
-    let fname = "wanix-${tag}-macos-arm64.tar.gz"
+    let fname = "ingot-${tag}-macos-arm64.tar.gz"
     let archive = "${tmp}/${fname}"
-    let _ = run_ok!(Os.cmd("tar", ["-czf", archive, "-C", "bin", "wanix"]) |> Os.with_cwd(cwd), "tar wanix archive")?
+    let _ = run_ok!(Os.cmd("tar", ["-czf", archive, "-C", "bin", "ingot"]) |> Os.with_cwd(cwd), "tar ingot archive")?
     let sha = Fs.hash_file!(archive)?
     Io.println!("packaged ${fname} (sha256:${sha})")
 
@@ -193,25 +193,25 @@ fn cmd_release_mac!(raw_tag: str, dry_run: bool) -> Result<i64, str> {
     if check_rel.status != 0 {
         let _ = Fs.write_file!(sums_path, merge_sha256sums("", fname, sha))?
         let notes_path = "${tmp}/release_notes.md"
-        let notes = "## WANix ${tag} — Wrapper Around Nix\n\n" +
-            "Single standalone `wanix` binary (TUI + dynamic compose + OCI image synthesis + SBOM/SLSA + MCP server).\n\n" +
+        let notes = "## Ingot ${tag} — Turn Any Repo into a Hermetic Artifact\n\n" +
+            "Single standalone `ingot` binary (TUI + dynamic compose + OCI image synthesis + SBOM/SLSA + MCP server).\n\n" +
             "### Install on macOS (Apple Silicon)\n\n" +
             "```sh\n" +
-            "curl -fL \"https://github.com/${REPO_SLUG}/releases/download/${tag}/wanix-${tag}-macos-arm64.tar.gz\" | tar -xz\n" +
-            "sudo mv wanix /usr/local/bin/wanix\n" +
-            "sudo xattr -d com.apple.quarantine /usr/local/bin/wanix 2>/dev/null || true\n" +
-            "wanix --help\n" +
+            "curl -fL \"https://github.com/${REPO_SLUG}/releases/download/${tag}/ingot-${tag}-macos-arm64.tar.gz\" | tar -xz\n" +
+            "sudo mv ingot /usr/local/bin/ingot\n" +
+            "sudo xattr -d com.apple.quarantine /usr/local/bin/ingot 2>/dev/null || true\n" +
+            "ingot --help\n" +
             "```\n\n" +
             "### Install on Linux (x86_64 / arm64)\n\n" +
             "```sh\n" +
             "# Replace linux-amd64 with linux-arm64 on ARM Linux\n" +
-            "curl -fL \"https://github.com/${REPO_SLUG}/releases/download/${tag}/wanix-${tag}-linux-amd64.tar.gz\" | tar -xz\n" +
-            "sudo mv wanix /usr/local/bin/wanix\n" +
-            "wanix --help\n" +
+            "curl -fL \"https://github.com/${REPO_SLUG}/releases/download/${tag}/ingot-${tag}-linux-amd64.tar.gz\" | tar -xz\n" +
+            "sudo mv ingot /usr/local/bin/ingot\n" +
+            "ingot --help\n" +
             "```\n"
         let _ = Fs.write_file!(notes_path, notes)?
         let _ = run_ok!(
-            Os.cmd("gh", ["release", "create", tag, archive, sums_path, "--repo", REPO_SLUG, "--title", "WANix ${tag}", "--notes-file", notes_path, "--generate-notes"]),
+            Os.cmd("gh", ["release", "create", tag, archive, sums_path, "--repo", REPO_SLUG, "--title", "Ingot ${tag}", "--notes-file", notes_path, "--generate-notes"]),
             "gh release create"
         )?
         Io.println!("created release ${REPO_SLUG} ${tag} with ${fname} + SHA256SUMS.txt")
@@ -236,8 +236,8 @@ fn print_usage!() {
     Io.println!("usage: maza run build.mz -- <command> [args]")
     Io.println!("")
     Io.println!("commands:")
-    Io.println!("  build                           Build optimized ./bin/wanix via build.sh")
-    Io.println!("  test                            Run tests/wanix_test.mz")
+    Io.println!("  build                           Build optimized ./bin/ingot via build.sh")
+    Io.println!("  test                            Run tests/ingot_test.mz")
     Io.println!("  bump <tag>                      Update version in maza.toml")
     Io.println!("  ship <tag>                      Bump maza.toml, commit, tag v<ver>, and push")
     Io.println!("  release-mac [tag] [--dry-run]   Build & upload macos-arm64 tarball from local MacBook")

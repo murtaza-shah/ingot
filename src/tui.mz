@@ -13,8 +13,8 @@ import src.core.flake as Flake
 import src.nix_ops as NixOps
 import src.store as Store
 
-// Lazygit-style Interactive TUI for wanix (Vercel/shadcn neutral charcoal & crisp white palette).
-// Launched automatically by `wanix` or `wanix <dir>`.
+// Lazygit-style Interactive TUI for ingot (Vercel/shadcn neutral charcoal & crisp white palette).
+// Launched automatically by `ingot` or `ingot <dir>`.
 //   Pane 0 [1]: Flake Packages (j/k, d=remove, i=init)
 //   Pane 1 [2]: Lock Inputs & Rollback Snapshots (r=rollback, u=vet update, U=apply update)
 //   Pane 2 [3]: Live <2ms Search (/ to search, a/Enter=add), Cache Radar (c), sh2-sync (s)
@@ -194,7 +194,7 @@ fn render_tui(st: TuiState, cols: i64, rows: i64) -> Term.Frame {
     // Top bar (row 0)
     f = Term.fill(f, 0, 0, w, 1, " ", st_header())
     let flake_tag = if st.has_flake { "flake.nix (" + Conv.i64_to_str(len(st.flake_pkgs)) + " pkgs)" } else { "no flake.nix (press i to init)" }
-    f = Term.put(f, 1, 0, "wanix", st_header())
+    f = Term.put(f, 1, 0, "ingot", st_header())
     f = Term.put(f, 8, 0, clip(st.dir + "  ·  " + flake_tag, w - 10), st_bar())
 
     // Layout: left column (36% width), right column (64% width)
@@ -396,7 +396,7 @@ fn render_tui(st: TuiState, cols: i64, rows: i64) -> Term.Frame {
 
 pub fn run_tui!(project_dir: str) -> Result<bool, str> {
     if !Term.is_tty!() {
-        return Result.Err("stdout/stdin is not a TTY; use subcommands like `wanix find`, `wanix scan`, `wanix check`")
+        return Result.Err("stdout/stdin is not a TTY; use subcommands like `ingot find`, `ingot scan`, `ingot check`")
     }
     // Index local /nix/store once on first launch if store table is empty
     match Store.open_store!(project_dir) {

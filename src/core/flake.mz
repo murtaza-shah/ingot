@@ -4,14 +4,14 @@ import std.Str
 
 // 100% Pure Standard Multi-System flake.nix Generator, Surgical Editor, Repo Scanner & flake.lock Differ.
 // Zero lock-in: generates completely standard Nix flakes that work with plain `nix develop`!
-pub const START_MARKER: str = "# wanix:packages:start"
-pub const END_MARKER: str = "# wanix:packages:end"
-pub const INPUTS_START: str = "# wanix:inputs:start"
-pub const INPUTS_END: str = "# wanix:inputs:end"
-pub const COMPOSED_START: str = "# wanix:composed:start"
-pub const COMPOSED_END: str = "# wanix:composed:end"
-pub const NIXCONFIG_START: str = "# wanix:nixconfig:start"
-pub const NIXCONFIG_END: str = "# wanix:nixconfig:end"
+pub const START_MARKER: str = "# ingot:packages:start"
+pub const END_MARKER: str = "# ingot:packages:end"
+pub const INPUTS_START: str = "# ingot:inputs:start"
+pub const INPUTS_END: str = "# ingot:inputs:end"
+pub const COMPOSED_START: str = "# ingot:composed:start"
+pub const COMPOSED_END: str = "# ingot:composed:end"
+pub const NIXCONFIG_START: str = "# ingot:nixconfig:start"
+pub const NIXCONFIG_END: str = "# ingot:nixconfig:end"
 
 pub struct ScanResult {
     detected_stacks: [str],
@@ -185,7 +185,7 @@ pub fn generate_flake_nix_with_nixpkgs(project_name: str, pkgs: [str], nixpkgs_u
         ""
     }
     return "{\n" +
-        "  description = \"${project_name} dev environment (managed cleanly by wanix; standard Nix flake)\";\n\n" +
+        "  description = \"${project_name} dev environment (managed cleanly by ingot; standard Nix flake)\";\n\n" +
         "  inputs = {\n" +
         "    nixpkgs.url = \"${np_url}\";\n" +
         "    ${INPUTS_START}\n" +
@@ -303,7 +303,7 @@ pub fn upsert_composed_package_opts(
 ) -> Result<str, str> {
     var src = nix_src
 
-    // Upgrade older wanix flake.nix files seamlessly if they lack inputs/composed markers.
+    // Upgrade older ingot flake.nix files seamlessly if they lack inputs/composed markers.
     if Str.contains(src, "outputs = { self, nixpkgs }:") {
         src = Str.replace(src, "outputs = { self, nixpkgs }:", "outputs = inputs@{ self, nixpkgs, ... }:")
     }
@@ -418,7 +418,7 @@ pub fn upsert_nix_config(nix_src: str, sub_url: str, pub_key: str) -> Result<str
     let s_idx = Str.find(nix_src, NIXCONFIG_START)
     let e_idx = Str.find(nix_src, NIXCONFIG_END)
     if s_idx >= 0 && e_idx > s_idx {
-        // Replace existing wanix nixConfig block (trim leading spaces before start marker)
+        // Replace existing ingot nixConfig block (trim leading spaces before start marker)
         var cut_s = s_idx
         while cut_s > 0 && Str.substr(nix_src, cut_s - 1, 1) == " " {
             cut_s -= 1
@@ -440,7 +440,7 @@ pub fn upsert_nix_config(nix_src: str, sub_url: str, pub_key: str) -> Result<str
     return Result.Ok(Str.substr(nix_src, 0, cut_in) + block + "\n\n" + Str.substr(nix_src, cut_in, len(nix_src) - cut_in))
 }
 
-// Parse package attrs from either a wanix-marked flake.nix OR any hand-written flake.nix!
+// Parse package attrs from either a ingot-marked flake.nix OR any hand-written flake.nix!
 pub fn parse_flake_packages(nix_src: str) -> [str] {
     var out: [str] = []
     let s_idx = Str.find(nix_src, START_MARKER)
@@ -507,12 +507,12 @@ pub fn parse_flake_packages(nix_src: str) -> [str] {
     return out
 }
 
-// Surgically replace packages inside a wanix-marked flake.nix (preserving all user shellHooks & custom outputs!).
+// Surgically replace packages inside a ingot-marked flake.nix (preserving all user shellHooks & custom outputs!).
 pub fn set_flake_packages(nix_src: str, pkgs: [str]) -> Result<str, str> {
     let s_idx = Str.find(nix_src, START_MARKER)
     let e_idx = Str.find(nix_src, END_MARKER)
     if s_idx < 0 || e_idx <= s_idx {
-        return Result.Err("flake.nix does not contain wanix package markers (# wanix:packages:start / end); run `wanix init` or add markers inside packages = with pkgs; [ ... ]")
+        return Result.Err("flake.nix does not contain ingot package markers (# ingot:packages:start / end); run `ingot init` or add markers inside packages = with pkgs; [ ... ]")
     }
     let prefix = Str.substr(nix_src, 0, s_idx + len(START_MARKER))
     let suffix = Str.substr(nix_src, e_idx, len(nix_src) - e_idx)
@@ -643,14 +643,14 @@ pub fn diff_flake_locks(old_json: str, new_json: str) -> [LockInputDiff] {
     return out
 }
 
-// Pure sh2.toml [profiles.nix] merger (inserts or replaces the wanix-managed block cleanly).
+// Pure sh2.toml [profiles.nix] merger (inserts or replaces the ingot-managed block cleanly).
 pub fn merge_sh2_nix_profile(existing_toml: str, path_val: str, extra_env_lines: [str]) -> str {
-    let start_tag = "# wanix:sh2-profile:start"
-    let end_tag = "# wanix:sh2-profile:end"
+    let start_tag = "# ingot:sh2-profile:start"
+    let end_tag = "# ingot:sh2-profile:end"
     var block_lines: [str] = [
         start_tag,
         "[profiles.nix]",
-        "description = \"Hermetic Nix devShell toolchain synced by wanix\"",
+        "description = \"Hermetic Nix devShell toolchain synced by ingot\"",
         "env_PATH = \"" + Str.replace(path_val, "\"", "\\\"") + "\"",
     ]
     for el in extra_env_lines {

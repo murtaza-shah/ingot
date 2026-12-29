@@ -1,27 +1,27 @@
-# WANix
+# Ingot
 
-**WANix** (**W**rapper **A**round **[Nix](https://nixos.org/)**) — turn any Git repository in the world into a reproducible [Nix](https://nixos.org/) derivation, a distroless OCI container, and a verifiable SBOM—without touching upstream code or burning LLM tokens.
+**Ingot** — turn any Git repository in the world into a reproducible [Nix](https://nixos.org/) derivation, a distroless OCI container, and a verifiable SBOM—without touching upstream code or burning LLM tokens.
 
-## Why WANix?
+## Why Ingot?
 
 [Nix](https://nixos.org/) gives you hermetic builds, minimal distroless containers, instant rollbacks, and cryptographic supply-chain provenance—but historically required every upstream repo to adopt Nix or an engineer to hand-write brittle derivations.
 
-**wanix flips Nix to the consumer side.** Point `wanix compose` at any public GitHub repo, private GitLab repo over SSH, or monorepo subdirectory, and it automatically detects the toolchain, synthesizes a clean standard `./nix/<name>.nix` derivation, wires `flake.nix`, and iteratively heals missing dependencies and hashes until the build succeeds. Pair it with `wanix oci` and `wanix provenance` to turn arbitrary source repos into clean-room OCI images with CycloneDX 1.5 SBOMs and SLSA v1.0 attestations—all routed through your corporate Artifactory mirrors if configured.
+**ingot flips Nix to the consumer side.** Point `ingot compose` at any public GitHub repo, private GitLab repo over SSH, or monorepo subdirectory, and it automatically detects the toolchain, synthesizes a clean standard `./nix/<name>.nix` derivation, wires `flake.nix`, and iteratively heals missing dependencies and hashes until the build succeeds. Pair it with `ingot oci` and `ingot provenance` to turn arbitrary source repos into clean-room OCI images with CycloneDX 1.5 SBOMs and SLSA v1.0 attestations—all routed through your corporate Artifactory mirrors if configured.
 
 ## Token-Less Brain & Self-Healing Refinement
 
-Unlike agentic build wrappers that burn thousands of LLM tokens guessing package names and retrying Dockerfiles, `wanix` ships with a **local, zero-token learning brain**:
+Unlike agentic build wrappers that burn thousands of LLM tokens guessing package names and retrying Dockerfiles, `ingot` ships with a **local, zero-token learning brain**:
 
-- **256-dim `F32x4` SIMD NCM Brain (`.wanix/wanix.db`)**: Maps raw compiler/linker/Autoconf symbols (`sqlite3.h`, `-lraylib`, `wasm-ld`, `icu-uc`, `bison`) to exact `nixpkgs` attributes offline in `<2ms`, with zero API keys and zero token cost.
-- **Continuous Local Refinement**: Every `wanix teach <query> <attr>` and `wanix index` (which harvests binaries from your local `/nix/store`) updates the persisted SIMD weights in SQLite, so lookup accuracy improves over time for your specific stack and internal tools.
-- **Deterministic Self-Healing Loop**: During `wanix compose`, a pure neuro-symbolic diagnoser (`src/core/doctor.mz`) intercepts Nix build failures—SRI hash mismatches, missing C headers, `pkg-config` modules, linker `-l` flags, missing CLI tools, and Autoconf `configure: error:` dependencies—patches `./nix/<name>.nix` automatically, and retries until the derivation converges (for example, composing `postgres/postgres` from raw source auto-heals `icu`, `bison`, `flex`, `perl`, `readline.dev`, and `zlib.dev` in sequence with zero manual edits).
+- **256-dim `F32x4` SIMD NCM Brain (`.ingot/ingot.db`)**: Maps raw compiler/linker/Autoconf symbols (`sqlite3.h`, `-lraylib`, `wasm-ld`, `icu-uc`, `bison`) to exact `nixpkgs` attributes offline in `<2ms`, with zero API keys and zero token cost.
+- **Continuous Local Refinement**: Every `ingot teach <query> <attr>` and `ingot index` (which harvests binaries from your local `/nix/store`) updates the persisted SIMD weights in SQLite, so lookup accuracy improves over time for your specific stack and internal tools.
+- **Deterministic Self-Healing Loop**: During `ingot compose`, a pure neuro-symbolic diagnoser (`src/core/doctor.mz`) intercepts Nix build failures—SRI hash mismatches, missing C headers, `pkg-config` modules, linker `-l` flags, missing CLI tools, and Autoconf `configure: error:` dependencies—patches `./nix/<name>.nix` automatically, and retries until the derivation converges (for example, composing `postgres/postgres` from raw source auto-heals `icu`, `bison`, `flex`, `perl`, `readline.dev`, and `zlib.dev` in sequence with zero manual edits).
 
 ## Supported Toolchains & Capabilities
 
 | Toolchain / Ecosystem | Detection | Nix Builder Strategy | Auto-Heal & Enterprise Features |
 | :--- | :--- | :--- | :--- |
 | **Rust** | `Cargo.toml` (+ `Cargo.lock`) | `pkgs.rustPlatform.buildRustPackage` | Auto-heals `cargoHash` (when lockless), missing C headers/libs, and `pkg-config`. |
-| **Go** | `go.mod` | `pkgs.buildGoModule` | Auto-heals `vendorHash`; honors `[registries] goproxy` from `wanix.toml`. |
+| **Go** | `go.mod` | `pkgs.buildGoModule` | Auto-heals `vendorHash`; honors `[registries] goproxy` from `ingot.toml`. |
 | **C / C++ (Autoconf & Make)** | `Makefile`, `GNUmakefile`, `configure` | `pkgs.stdenv.mkDerivation` | Parallel builds (`enableParallelBuilding = true`); auto-heals missing headers, `-l` libs, `pkg-config`, and Autoconf `configure: error:` deps. |
 | **C / C++ (CMake)** | `CMakeLists.txt` | `pkgs.stdenv.mkDerivation` + `cmake` / `ninja` | Auto-heals missing headers, libraries, and native build tools. |
 | **Zig** | `build.zig` | `pkgs.stdenv.mkDerivation` + `zig` | Standard Zig build hook with hermetic cache setup. |
@@ -31,13 +31,13 @@ Unlike agentic build wrappers that burn thousands of LLM tokens guessing package
 | **Java (Gradle)** | `build.gradle` / `.kts` | `stdenv.mkDerivation` + Gradle `mitmCache` | Detects `bootJar` / `shadowJar`, SHA-256 locks Gradle deps (`nix/<name>-deps.json`). |
 | **Helm Charts** | `Chart.yaml` | `pkgs.stdenv.mkDerivation` (packaged chart) | Packages Helm charts (including monorepo `--subdir`) into reproducible `/nix/store` outputs. |
 | **Existing Nix Flakes** | `flake.nix` | Flake passthrough input | Wires upstream flake directly into your project's `flake.nix` without rewriting it. |
-| **Any Composed Pkg / JAR / Attr $\rightarrow$ OCI** | `wanix oci` / `--oci` | `pkgs.dockerTools.buildLayeredImage` | Minimal distroless `.tar.gz` OCI image (`linux/amd64`, `linux/arm64`), custom entrypoint, ports, env, extra pkgs, and corporate CA injection. |
+| **Any Composed Pkg / JAR / Attr $\rightarrow$ OCI** | `ingot oci` / `--oci` | `pkgs.dockerTools.buildLayeredImage` | Minimal distroless `.tar.gz` OCI image (`linux/amd64`, `linux/arm64`), custom entrypoint, ports, env, extra pkgs, and corporate CA injection. |
 
 All strategies support **public GitHub/GitLab**, **private GitLab/SSH repos** (`flake = false` inputs), **monorepo `--subdir` targeting**, **`--submodules`**, **corporate CA bundles**, **binary cache setup/push**, and **CycloneDX 1.5 / SLSA v1.0** provenance export.
 
 ## Benchmarks (Zero-Touch Composition)
 
-Measured end-to-end via `wanix compose <url> --ref <tag>` on Apple Silicon macOS (zero manual edits to any generated `.nix` file):
+Measured end-to-end via `ingot compose <url> --ref <tag>` on Apple Silicon macOS (zero manual edits to any generated `.nix` file):
 
 | Repository | Ref | Language / Framework | Nix Builder | Automatic Retries (Heals) | LLM Tokens Used | End-to-End Time |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -50,7 +50,7 @@ Measured end-to-end via `wanix compose <url> --ref <tag>` on Apple Silicon macOS
 | **[junegunn/fzf](https://github.com/junegunn/fzf)** | `v0.56.3` | Go (Go Modules) | `buildGoModule` | **1** (`vendorHash` SRI patch) | **0** | **15.1s** *(8.2s final build)* |
 | **[psf/black](https://github.com/psf/black)** | `24.10.0` | Python (Hatchling / PEP 517) | `buildPythonApplication` | **0** *(first-shot)* | **0** | **6.4s** *(4.1s build)* |
 
-> Every heal decision above was performed offline by `wanix`'s deterministic neuro-symbolic doctor + 256-dim SIMD lookup brain (`0` LLM tokens, `0ms` per heal step).
+> Every heal decision above was performed offline by `ingot`'s deterministic neuro-symbolic doctor + 256-dim SIMD lookup brain (`0` LLM tokens, `0ms` per heal step).
 
 ---
 
@@ -60,7 +60,7 @@ Requires [Maza](https://github.com/murtazashah/maza) and Nix (with flakes enable
 
 ```bash
 ./build.sh
-# builds ./bin/wanix
+# builds ./bin/ingot
 ```
 
 ---
@@ -71,19 +71,19 @@ Requires [Maza](https://github.com/murtazashah/maza) and Nix (with flakes enable
 
 | Command | Description |
 | :--- | :--- |
-| `wanix [dir]` | Open the interactive lazygit-style TUI (defaults to current directory). |
-| `wanix init [--dir D] [--force] [--nixpkgs URL]` | Scan the repo and generate a clean multi-system `flake.nix`. |
-| `wanix scan [--dir D] [--json]` | Detect toolchains, manifests, and C `#includes` and recommend nixpkgs attributes. |
-| `wanix find <query> [--top N] [--json]` | `<2ms` offline lookup from binary, C header, library, or name to nixpkgs attr. |
-| `wanix teach <query> <attr>` | Teach the local SIMD lookup brain a custom alias. |
-| `wanix add <pkg...> [--dir D]` | Add packages to `flake.nix` (auto-snapshots `flake.nix` & `flake.lock`). |
-| `wanix remove <pkg...> [--dir D]` | Remove packages from `flake.nix` (alias: `rm`; auto-snapshots). |
+| `ingot [dir]` | Open the interactive lazygit-style TUI (defaults to current directory). |
+| `ingot init [--dir D] [--force] [--nixpkgs URL]` | Scan the repo and generate a clean multi-system `flake.nix`. |
+| `ingot scan [--dir D] [--json]` | Detect toolchains, manifests, and C `#includes` and recommend nixpkgs attributes. |
+| `ingot find <query> [--top N] [--json]` | `<2ms` offline lookup from binary, C header, library, or name to nixpkgs attr. |
+| `ingot teach <query> <attr>` | Teach the local SIMD lookup brain a custom alias. |
+| `ingot add <pkg...> [--dir D]` | Add packages to `flake.nix` (auto-snapshots `flake.nix` & `flake.lock`). |
+| `ingot remove <pkg...> [--dir D]` | Remove packages from `flake.nix` (alias: `rm`; auto-snapshots). |
 
 ### Dynamic Composition & OCI Images
 
 ```bash
 # Compose any public or private Git repo into ./nix/<name>.nix and build it
-wanix compose <url> \
+ingot compose <url> \
   [--ref <branch|tag|rev>] \
   [--name <pkg-name>] \
   [--subdir <path/in/monorepo>] \
@@ -99,7 +99,7 @@ wanix compose <url> \
   [--dir D] [--json]
 
 # Wrap any composed package, JAR/WAR, or nixpkgs attribute as a minimal OCI image
-wanix oci <pkg> \
+ingot oci <pkg> \
   [--arch linux/amd64|linux/arm64] \
   [--entrypoint <cmd>] \
   [--jar <glob-or-name>] \
@@ -114,51 +114,51 @@ wanix oci <pkg> \
 
 ```bash
 # Compose a Go/Rust CLI from GitHub and emit a distroless OCI tarball in one step
-wanix compose https://github.com/junegunn/fzf --oci
+ingot compose https://github.com/junegunn/fzf --oci
 
 # Compose a subdirectory from a private GitLab repo over SSH
-wanix compose git+ssh://git@gitlab.corp/team/monorepo.git --subdir services/api --ref main --oci
+ingot compose git+ssh://git@gitlab.corp/team/monorepo.git --subdir services/api --ref main --oci
 
 # Wrap a composed package with custom runtime config for linux/amd64
-wanix oci api --arch linux/amd64 --port 8080 --env LOG_LEVEL=info --with cacert
+ingot oci api --arch linux/amd64 --port 8080 --env LOG_LEVEL=info --with cacert
 ```
 
 ### Binary Caches & Supply-Chain Provenance
 
 | Command | Description |
 | :--- | :--- |
-| `wanix cache setup <url> [pubkey] [--dir D]` | Wire an S3, GCS, or Artifactory binary cache substituter into `flake.nix`. |
-| `wanix cache push <dest> [target] [--secret-key path] [--dir D]` | Sign and push a realized Nix closure to an S3/GCS/file binary cache. |
-| `wanix check [target] [--offline] [--json]` | Pre-flight `cache.nixos.org` hit/miss & closure size radar before building. |
-| `wanix provenance [target] [--format cyclonedx\|slsa\|json] [--dir D]` | Export CycloneDX 1.5 SBOM, in-toto/SLSA v1.0 provenance, or full closure audit. |
+| `ingot cache setup <url> [pubkey] [--dir D]` | Wire an S3, GCS, or Artifactory binary cache substituter into `flake.nix`. |
+| `ingot cache push <dest> [target] [--secret-key path] [--dir D]` | Sign and push a realized Nix closure to an S3/GCS/file binary cache. |
+| `ingot check [target] [--offline] [--json]` | Pre-flight `cache.nixos.org` hit/miss & closure size radar before building. |
+| `ingot provenance [target] [--format cyclonedx\|slsa\|json] [--dir D]` | Export CycloneDX 1.5 SBOM, in-toto/SLSA v1.0 provenance, or full closure audit. |
 
 **Examples:**
 
 ```bash
 # Export a CycloneDX 1.5 SBOM (for Dependency-Track, Trivy, Grype, Artifactory Xray)
-wanix provenance .#api-image --format cyclonedx > sbom.cdx.json
+ingot provenance .#api-image --format cyclonedx > sbom.cdx.json
 
 # Export an in-toto / SLSA v1.0 attestation statement (ready for `cosign attest`)
-wanix provenance .#api-image --format slsa > provenance.slsa.json
+ingot provenance .#api-image --format slsa > provenance.slsa.json
 ```
 
 ### Diagnostics, Safety & Integrations
 
 | Command | Description |
 | :--- | :--- |
-| `wanix doctor [--fix] [-- <cmd...>]` | Diagnose Nix stderr (via stdin pipe or by wrapping `<cmd...>`) and optionally auto-fix. |
-| `wanix vet [--apply] [--dir D] [--json]` | Safely preview `nix flake update` lock diffs before applying them. |
-| `wanix rollback [id] [--dir D]` | Restore a previous `flake.nix` + `flake.lock` snapshot from `.wanix/wanix.db`. |
-| `wanix sh2-sync [--dir D]` | Sync hermetic `/nix/store` `PATH` and compiler env vars into `sh2.toml [profiles.nix]`. |
-| `wanix index [--dir D]` | Index local `/nix/store` binaries into the local SQLite catalog. |
-| `wanix stats [--dir D]` | Show catalog size, snapshots, and local lookup brain stats. |
-| `wanix mcp [--dir D]` | Run the JSON-RPC 2.0 stdio MCP server for coding agents. |
+| `ingot doctor [--fix] [-- <cmd...>]` | Diagnose Nix stderr (via stdin pipe or by wrapping `<cmd...>`) and optionally auto-fix. |
+| `ingot vet [--apply] [--dir D] [--json]` | Safely preview `nix flake update` lock diffs before applying them. |
+| `ingot rollback [id] [--dir D]` | Restore a previous `flake.nix` + `flake.lock` snapshot from `.ingot/ingot.db`. |
+| `ingot sh2-sync [--dir D]` | Sync hermetic `/nix/store` `PATH` and compiler env vars into `sh2.toml [profiles.nix]`. |
+| `ingot index [--dir D]` | Index local `/nix/store` binaries into the local SQLite catalog. |
+| `ingot stats [--dir D]` | Show catalog size, snapshots, and local lookup brain stats. |
+| `ingot mcp [--dir D]` | Run the JSON-RPC 2.0 stdio MCP server for coding agents. |
 
 ---
 
-## Configuration (`wanix.toml`)
+## Configuration (`ingot.toml`)
 
-Place a `wanix.toml` file in your project root to route language-ecosystem dependency fetches through corporate/Artifactory mirrors (including age-gated proxies) and inject a custom root CA certificate into synthesized derivations and OCI images.
+Place a `ingot.toml` file in your project root to route language-ecosystem dependency fetches through corporate/Artifactory mirrors (including age-gated proxies) and inject a custom root CA certificate into synthesized derivations and OCI images.
 
 ```toml
 [registries]
@@ -193,7 +193,7 @@ ca_bundle = "certs/corp-ca.pem"
 | `pypi` | Python (`python_pyproject`, `python_wheels`) | Automatically switches to fixed-output-derivation (FOD) wheelhouse mode with `PIP_INDEX_URL`, allowing private/internal wheels to be hash-locked reproducibly. |
 | `ca_bundle` / `ca` | All composed derivations & OCI images | Wires `SSL_CERT_FILE` and `NODE_EXTRA_CA_CERTS` to the relative PEM path so TLS validation succeeds behind corporate MITM/internal CAs. |
 
-All active `[registries]` entries and configured binary cache substituters are automatically surfaced in `wanix provenance` outputs (JSON, CycloneDX 1.5, and SLSA v1.0) for compliance auditing.
+All active `[registries]` entries and configured binary cache substituters are automatically surfaced in `ingot provenance` outputs (JSON, CycloneDX 1.5, and SLSA v1.0) for compliance auditing.
 
 ---
 
@@ -202,27 +202,27 @@ All active `[registries]` entries and configured binary cache substituters are a
 Start the stdio MCP server with:
 
 ```bash
-wanix mcp --dir /path/to/project
+ingot mcp --dir /path/to/project
 ```
 
 Exposed tools:
-- `wanix_find` — Offline `<2ms` binary/header/lib to nixpkgs lookup
-- `wanix_scan` — Scan repo manifests & C `#includes` for recommended packages
-- `wanix_add` — Add nixpkgs packages to `flake.nix` with automatic snapshotting
-- `wanix_compose` — Compose & build any Git repo (or subdir/Helm/OCI) with self-healing
-- `wanix_oci` — Wrap any composed package, JAR, or nixpkgs attr as an OCI image
-- `wanix_provenance` — Export JSON, CycloneDX 1.5 SBOM, or SLSA v1.0 provenance
-- `wanix_cache` — Configure (`setup`) or upload (`push`) binary caches
-- `wanix_check_cache` — Pre-flight `cache.nixos.org` hit/miss & closure radar
-- `wanix_diagnose` — Translate raw Nix stderr into root cause + exact fix
-- `wanix_rollback` — Roll back `flake.nix` and `flake.lock` to a previous snapshot
-- `wanix_sh2_sync` — Sync Nix devShell environment into `sh2.toml`
+- `ingot_find` — Offline `<2ms` binary/header/lib to nixpkgs lookup
+- `ingot_scan` — Scan repo manifests & C `#includes` for recommended packages
+- `ingot_add` — Add nixpkgs packages to `flake.nix` with automatic snapshotting
+- `ingot_compose` — Compose & build any Git repo (or subdir/Helm/OCI) with self-healing
+- `ingot_oci` — Wrap any composed package, JAR, or nixpkgs attr as an OCI image
+- `ingot_provenance` — Export JSON, CycloneDX 1.5 SBOM, or SLSA v1.0 provenance
+- `ingot_cache` — Configure (`setup`) or upload (`push`) binary caches
+- `ingot_check_cache` — Pre-flight `cache.nixos.org` hit/miss & closure radar
+- `ingot_diagnose` — Translate raw Nix stderr into root cause + exact fix
+- `ingot_rollback` — Roll back `flake.nix` and `flake.lock` to a previous snapshot
+- `ingot_sh2_sync` — Sync Nix devShell environment into `sh2.toml`
 
 ---
 
 ## Running in Docker (Without Installing Nix Locally)
 
-If you want to try or demo `wanix` on a machine without Nix installed, you can install Determinate Nix inside a Linux container using `--init none` and `sandbox = false`:
+If you want to try or demo `ingot` on a machine without Nix installed, you can install Determinate Nix inside a Linux container using `--init none` and `sandbox = false`:
 
 ```dockerfile
 FROM ubuntu:24.04
@@ -237,7 +237,7 @@ RUN curl --proto '=https' --tlsv1.2 -sSf -L https://install.determinate.systems/
 ENV PATH="/nix/var/nix/profiles/default/bin:${PATH}"
 ```
 
-Mount a named volume on `/nix` (`-v wanix-nix-store:/nix`) to keep the Nix store warm across container restarts, and copy emitted `.tar.gz` OCI images to a bind-mounted directory to `docker load` and run them on the host.
+Mount a named volume on `/nix` (`-v ingot-nix-store:/nix`) to keep the Nix store warm across container restarts, and copy emitted `.tar.gz` OCI images to a bind-mounted directory to `docker load` and run them on the host.
 
 ---
 

@@ -1,5 +1,5 @@
 .maza/
-.wanix/
+.ingot/
 bin/
 *.db
 *.db-wal

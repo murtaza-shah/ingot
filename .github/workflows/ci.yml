@@ -48,21 +48,21 @@ jobs:
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           "$HOME/.local/bin/maza" --version
 
-      - name: Run build.mz & wanix unit tests
+      - name: Run build.mz & ingot unit tests
         run: |
           maza test build.mz
-          maza test tests/wanix_test.mz
+          maza test tests/ingot_test.mz
 
       - name: Build release binary
         run: |
           ./build.sh
-          ./bin/wanix --help
+          ./bin/ingot --help
 
-      - name: Upload built wanix binary
+      - name: Upload built ingot binary
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: wanix-linux-amd64
-          path: bin/wanix
+          name: ingot-linux-amd64
+          path: bin/ingot
           retention-days: 1
 
   dogfood-e2e:
@@ -74,14 +74,14 @@ jobs:
     timeout-minutes: 20
 
     steps:
-      - name: Download built wanix binary
+      - name: Download built ingot binary
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          name: wanix-linux-amd64
+          name: ingot-linux-amd64
           path: bin
 
-      - name: Make wanix executable
-        run: chmod +x bin/wanix
+      - name: Make ingot executable
+        run: chmod +x bin/ingot
 
       - name: Install Determinate Nix
         uses: DeterminateSystems/nix-installer-action@main
@@ -89,18 +89,18 @@ jobs:
       - name: Enable Magic Nix Cache
         uses: DeterminateSystems/magic-nix-cache-action@main
 
-      - name: Dogfood wanix compose --oci, Docker run, and provenance
+      - name: Dogfood ingot compose --oci, Docker run, and provenance
         run: |
           set -euo pipefail
-          WANIX="$(pwd)/bin/wanix"
+          INGOT="$(pwd)/bin/ingot"
           WORK="$(mktemp -d)"
           cd "$WORK"
           git init -q
-          git config user.name "wanix-ci"
-          git config user.email "ci@wanix.dev"
+          git config user.name "ingot-ci"
+          git config user.email "ci@ingot.dev"
 
-          "$WANIX" init --dir .
-          "$WANIX" compose https://github.com/junegunn/fzf --ref v0.56.3 --oci --json --dir . > compose.json
+          "$INGOT" init --dir .
+          "$INGOT" compose https://github.com/junegunn/fzf --ref v0.56.3 --oci --json --dir . > compose.json
           cat compose.json
 
           status="$(jq -r '.status' compose.json)"
@@ -117,7 +117,7 @@ jobs:
           docker run --rm "$loaded" --version
 
           # Verify CycloneDX 1.5 SBOM & SLSA v1.0 provenance export
-          "$WANIX" provenance .#fzf-image --format cyclonedx --dir . > sbom.cdx.json
-          "$WANIX" provenance .#fzf-image --format slsa --dir . > provenance.slsa.json
+          "$INGOT" provenance .#fzf-image --format cyclonedx --dir . > sbom.cdx.json
+          "$INGOT" provenance .#fzf-image --format slsa --dir . > provenance.slsa.json
           jq -e '.bomFormat == "CycloneDX" and (.components | length) > 0' sbom.cdx.json
           jq -e '.predicateType == "https://slsa.dev/provenance/v1" and (.predicate.buildDefinition.resolvedDependencies | length) > 0' provenance.slsa.json

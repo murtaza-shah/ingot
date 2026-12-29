@@ -56,26 +56,26 @@ jobs:
           "$HOME/.local/bin/maza" --version
 
       - name: Run unit tests
-        run: maza test tests/wanix_test.mz
+        run: maza test tests/ingot_test.mz
 
       - name: Build release binary
         run: |
           ./build.sh
-          ./bin/wanix --help
+          ./bin/ingot --help
 
       - name: Package release archive
         env:
           TARGET: ${{ matrix.target }}
         run: |
           mkdir -p dist
-          archive="dist/wanix-${GITHUB_REF_NAME}-${TARGET}.tar.gz"
-          tar -czf "$archive" -C bin wanix
+          archive="dist/ingot-${GITHUB_REF_NAME}-${TARGET}.tar.gz"
+          tar -czf "$archive" -C bin ingot
           ls -lh "$archive"
 
       - name: Upload artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: wanix-${{ matrix.target }}
+          name: ingot-${{ matrix.target }}
           path: dist/*.tar.gz
 
   release:
@@ -129,32 +129,32 @@ jobs:
               --clobber
           else
             cat > /tmp/release_notes.md <<EOF
-          ## WANix ${GITHUB_REF_NAME} — Wrapper Around Nix
+          ## Ingot ${GITHUB_REF_NAME} — Turn Any Repo into a Hermetic Artifact
 
-          Single standalone \`wanix\` binary (TUI + dynamic compose + OCI image synthesis + SBOM/SLSA + MCP server).
+          Single standalone \`ingot\` binary (TUI + dynamic compose + OCI image synthesis + SBOM/SLSA + MCP server).
 
           ### Install on macOS (Apple Silicon)
 
           \`\`\`sh
-          curl -fL "https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}/wanix-${GITHUB_REF_NAME}-macos-arm64.tar.gz" | tar -xz
-          sudo mv wanix /usr/local/bin/wanix
-          sudo xattr -d com.apple.quarantine /usr/local/bin/wanix 2>/dev/null || true
-          wanix --help
+          curl -fL "https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}/ingot-${GITHUB_REF_NAME}-macos-arm64.tar.gz" | tar -xz
+          sudo mv ingot /usr/local/bin/ingot
+          sudo xattr -d com.apple.quarantine /usr/local/bin/ingot 2>/dev/null || true
+          ingot --help
           \`\`\`
 
           ### Install on Linux (x86_64 / arm64)
 
           \`\`\`sh
           # Replace linux-amd64 with linux-arm64 on ARM Linux
-          curl -fL "https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}/wanix-${GITHUB_REF_NAME}-linux-amd64.tar.gz" | tar -xz
-          sudo mv wanix /usr/local/bin/wanix
-          wanix --help
+          curl -fL "https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}/ingot-${GITHUB_REF_NAME}-linux-amd64.tar.gz" | tar -xz
+          sudo mv ingot /usr/local/bin/ingot
+          ingot --help
           \`\`\`
           EOF
 
             gh release create "${GITHUB_REF_NAME}" dist/* \
               --repo "${GITHUB_REPOSITORY}" \
-              --title "WANix ${GITHUB_REF_NAME}" \
+              --title "Ingot ${GITHUB_REF_NAME}" \
               --notes-file /tmp/release_notes.md \
               --generate-notes
           fi

@@ -109,12 +109,12 @@ fn test_flake_generation_editing_lock_diff_and_sh2!() {
     Test.assert_true!(Str.contains(m1, "[profiles.nix]"), "writes [profiles.nix]")
     Test.assert_true!(Str.contains(m1, "[tasks]"), "preserves existing sh2.toml tasks")
     let m2 = Flake.merge_sh2_nix_profile(m1, "/nix/store/xyz/bin", [])
-    Test.assert_true!(Str.contains(m2, "/nix/store/xyz/bin"), "updates existing wanix block in place")
+    Test.assert_true!(Str.contains(m2, "/nix/store/xyz/bin"), "updates existing ingot block in place")
     Test.assert_true!(!Str.contains(m2, "/nix/store/abc/bin"), "replaces old path cleanly")
 }
 
 fn test_simd_lookup_snapshots_rollback_and_mcp!() {
-    let dir = "/tmp/wanix_test_repo"
+    let dir = "/tmp/ingot_test_repo"
     let _ = Fs.remove_all!(dir)
     let _ = Fs.mkdir_all!(dir)
     let _ = Fs.write_file!(dir + "/Cargo.toml", "[package]\nname = \"demo\"\n")
@@ -168,11 +168,11 @@ fn test_simd_lookup_snapshots_rollback_and_mcp!() {
     Test.assert_eq!(len(rolled_pkgs), len(before_pkgs), "rollback restored exact previous package count")
 
     // 3. MCP JSON-RPC round-trip
-    let r1 = Mcp.handle_rpc_line!(dir, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"wanix_find\",\"arguments\":{\"query\":\"rg\"}}}")
-    Test.assert_true!(Str.contains(r1, "ripgrep"), "MCP wanix_find resolves rg -> ripgrep")
+    let r1 = Mcp.handle_rpc_line!(dir, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"ingot_find\",\"arguments\":{\"query\":\"rg\"}}}")
+    Test.assert_true!(Str.contains(r1, "ripgrep"), "MCP ingot_find resolves rg -> ripgrep")
 
     let r_list = Mcp.handle_rpc_line!(dir, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}")
-    Test.assert_true!(Str.contains(r_list, "wanix_compose"), "MCP tools/list exposes wanix_compose")
+    Test.assert_true!(Str.contains(r_list, "ingot_compose"), "MCP tools/list exposes ingot_compose")
 
     let _ = Fs.remove_all!(dir)
 }
@@ -276,7 +276,7 @@ fn test_dynamic_composition_core!() {
     Test.assert_true!(Str.contains(oci_nix, "mkdir -m 1777 -p ./tmp"), "creates /tmp via fakeRootCommands")
     Test.assert_true!(Str.contains(base_flake, "nixpkgs.legacyPackages."), "uses legacyPackages instead of re-importing nixpkgs")
 
-    // 9. Standalone `wanix oci` JAR + ports + env + cross-arch + nixConfig binary cache
+    // 9. Standalone `ingot oci` JAR + ports + env + cross-arch + nixConfig binary cache
     Test.assert_eq!(Comp.arch_to_nix_system("linux/amd64"), "x86_64-linux", "maps linux/amd64")
     Test.assert_eq!(Comp.arch_to_nix_system("linux/arm64"), "aarch64-linux", "maps linux/arm64")
     let jar_oci = Comp.render_oci_image_spec(Comp.OciSpec {
@@ -332,9 +332,9 @@ fn test_dynamic_composition_core!() {
     }
     Test.assert_true!(Str.contains(wired_gl, "billing-src = { url = \"git+ssh://git@gitlab.corp.internal/platform/payments/billing.git?ref=v2.4.0&submodules=1\"; flake = false; };"), "wires flake = false SSH input")
 
-    // 11. Artifactory / corporate registries (`wanix.toml` [registries]) -> injected into Go/Maven/npm recipes
+    // 11. Artifactory / corporate registries (`ingot.toml` [registries]) -> injected into Go/Maven/npm recipes
     let toml = "[registries]\ngoproxy = \"https://artifactory.corp/artifactory/api/go/go-virtual\"\nmaven = \"https://artifactory.corp/artifactory/maven-virtual\"\nnpm = \"https://artifactory.corp/artifactory/api/npm/npm-virtual/\"\npypi = \"https://artifactory.corp/artifactory/api/pypi/pypi-virtual/simple\"\n"
-    let regs = Comp.parse_wanix_toml_registries(toml)
+    let regs = Comp.parse_ingot_toml_registries(toml)
     Test.assert_eq!(regs.goproxy, "https://artifactory.corp/artifactory/api/go/go-virtual", "parses goproxy")
     Test.assert_eq!(regs.maven, "https://artifactory.corp/artifactory/maven-virtual", "parses maven")
     Test.assert_eq!(regs.npm, "https://artifactory.corp/artifactory/api/npm/npm-virtual/", "parses npm")
@@ -380,7 +380,7 @@ fn test_dynamic_composition_core!() {
     Test.assert_true!(Str.contains(cdx, "pkg:maven/org.springframework.boot/spring-boot-starter@3.3.2"), "includes pkg:maven PURL from deps.json")
     Test.assert_true!(Str.contains(cdx, expected_hex), "emits lowercase hex SHA-256 in CycloneDX")
     Test.assert_true!(!Str.contains(cdx, "sha256-47DEQpj8"), "does not emit raw SRI base64 in CycloneDX")
-    Test.assert_true!(Str.contains(cdx, "wanix:registry:goproxy"), "surfaces Artifactory registry in CycloneDX")
+    Test.assert_true!(Str.contains(cdx, "ingot:registry:goproxy"), "surfaces Artifactory registry in CycloneDX")
 
     let slsa = Mcp.encode_slsa_json(sample_prov)
     Test.assert_true!(Str.contains(slsa, "https://in-toto.io/Statement/v1"), "emits in-toto v1 statement")
@@ -424,10 +424,10 @@ fn test_dynamic_composition_core!() {
     Test.assert_eq!(filtered_go_regs.goproxy, regs.goproxy, "keeps wired goproxy in provenance")
     Test.assert_eq!(filtered_go_regs.maven, "", "omits unwired maven registry from Go provenance")
 
-    let jdk_hits = Store.find_packages!("/tmp/wanix-nonexistent-test-dir", "jdk17", 5)
+    let jdk_hits = Store.find_packages!("/tmp/ingot-nonexistent-test-dir", "jdk17", 5)
     match jdk_hits {
         Result.Ok(pair) => {
-            Test.assert_true!(len(pair.0) > 0 && pair.0[0].attr == "jdk17", "wanix find jdk17 returns jdk17 first")
+            Test.assert_true!(len(pair.0) > 0 && pair.0[0].attr == "jdk17", "ingot find jdk17 returns jdk17 first")
         },
         Result.Err(_) => {},
     }

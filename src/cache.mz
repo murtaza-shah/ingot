@@ -308,7 +308,7 @@ pub fn check_flake_cache!(project_dir: str, target_in: str, offline: bool) -> Re
         }
     }
 
-    // Compare closure size vs previous check stored in .wanix/wanix.db
+    // Compare closure size vs previous check stored in .ingot/ingot.db
     var prev_bytes = 0
     match Store.open_store!(project_dir) {
         Result.Ok(db) => {

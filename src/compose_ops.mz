@@ -61,8 +61,8 @@ pub struct ProvenanceReport {
 }
 
 pub fn load_project_registries!(project_dir: str) -> Comp.RegistryConfig {
-    match Fs.read_file!(project_dir + "/wanix.toml") {
-        Result.Ok(txt) => return Comp.parse_wanix_toml_registries(txt),
+    match Fs.read_file!(project_dir + "/ingot.toml") {
+        Result.Ok(txt) => return Comp.parse_ingot_toml_registries(txt),
         Result.Err(_) => return Comp.empty_registries(),
     }
 }
@@ -998,7 +998,7 @@ pub fn compose_oci_ext!(
     return Result.Err("OCI build failed (" + build_target + "): " + tail_lines(bres.2, 12))
 }
 
-// Full end-to-end compose pipeline (used by CLI `wanix compose` and MCP `wanix_compose`).
+// Full end-to-end compose pipeline (used by CLI `ingot compose` and MCP `ingot_compose`).
 pub fn compose_repo!(
     project_dir: str,
     raw_url: str,

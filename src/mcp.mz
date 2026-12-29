@@ -201,37 +201,37 @@ fn store_path_label(sp: str) -> str {
 pub fn encode_cyclonedx_json(r: ComposeOps.ProvenanceReport) -> str {
     var props: [str] = []
     if len(r.source_line) > 0 {
-        props = push(props, Json.object([Json.entry("name", Json.encode_str("wanix:source")), Json.entry("value", Json.encode_str(r.source_line))]))
+        props = push(props, Json.object([Json.entry("name", Json.encode_str("ingot:source")), Json.entry("value", Json.encode_str(r.source_line))]))
     }
     if len(r.derivation_file) > 0 {
-        props = push(props, Json.object([Json.entry("name", Json.encode_str("wanix:recipe")), Json.entry("value", Json.encode_str(r.derivation_file))]))
+        props = push(props, Json.object([Json.entry("name", Json.encode_str("ingot:recipe")), Json.entry("value", Json.encode_str(r.derivation_file))]))
     }
     if len(r.registries.goproxy) > 0 {
-        props = push(props, Json.object([Json.entry("name", Json.encode_str("wanix:registry:goproxy")), Json.entry("value", Json.encode_str(r.registries.goproxy))]))
+        props = push(props, Json.object([Json.entry("name", Json.encode_str("ingot:registry:goproxy")), Json.entry("value", Json.encode_str(r.registries.goproxy))]))
     }
     if len(r.registries.goprivate) > 0 {
-        props = push(props, Json.object([Json.entry("name", Json.encode_str("wanix:registry:goprivate")), Json.entry("value", Json.encode_str(r.registries.goprivate))]))
+        props = push(props, Json.object([Json.entry("name", Json.encode_str("ingot:registry:goprivate")), Json.entry("value", Json.encode_str(r.registries.goprivate))]))
     }
     if len(r.registries.maven) > 0 {
-        props = push(props, Json.object([Json.entry("name", Json.encode_str("wanix:registry:maven")), Json.entry("value", Json.encode_str(r.registries.maven))]))
+        props = push(props, Json.object([Json.entry("name", Json.encode_str("ingot:registry:maven")), Json.entry("value", Json.encode_str(r.registries.maven))]))
     }
     if len(r.registries.maven_settings) > 0 {
-        props = push(props, Json.object([Json.entry("name", Json.encode_str("wanix:registry:maven_settings")), Json.entry("value", Json.encode_str(r.registries.maven_settings))]))
+        props = push(props, Json.object([Json.entry("name", Json.encode_str("ingot:registry:maven_settings")), Json.entry("value", Json.encode_str(r.registries.maven_settings))]))
     }
     if len(r.registries.npm) > 0 {
-        props = push(props, Json.object([Json.entry("name", Json.encode_str("wanix:registry:npm")), Json.entry("value", Json.encode_str(r.registries.npm))]))
+        props = push(props, Json.object([Json.entry("name", Json.encode_str("ingot:registry:npm")), Json.entry("value", Json.encode_str(r.registries.npm))]))
     }
     if len(r.registries.pypi) > 0 {
-        props = push(props, Json.object([Json.entry("name", Json.encode_str("wanix:registry:pypi")), Json.entry("value", Json.encode_str(r.registries.pypi))]))
+        props = push(props, Json.object([Json.entry("name", Json.encode_str("ingot:registry:pypi")), Json.entry("value", Json.encode_str(r.registries.pypi))]))
     }
     if len(r.registries.pypi_extra) > 0 {
-        props = push(props, Json.object([Json.entry("name", Json.encode_str("wanix:registry:pypi_extra")), Json.entry("value", Json.encode_str(r.registries.pypi_extra))]))
+        props = push(props, Json.object([Json.entry("name", Json.encode_str("ingot:registry:pypi_extra")), Json.entry("value", Json.encode_str(r.registries.pypi_extra))]))
     }
     for s in r.substituters {
-        props = push(props, Json.object([Json.entry("name", Json.encode_str("wanix:substituter")), Json.entry("value", Json.encode_str(s))]))
+        props = push(props, Json.object([Json.entry("name", Json.encode_str("ingot:substituter")), Json.entry("value", Json.encode_str(s))]))
     }
     if r.locked_gradle_deps > 0 {
-        props = push(props, Json.object([Json.entry("name", Json.encode_str("wanix:locked_gradle_deps")), Json.entry("value", Json.encode_str(Conv.i64_to_str(r.locked_gradle_deps)))]))
+        props = push(props, Json.object([Json.entry("name", Json.encode_str("ingot:locked_gradle_deps")), Json.entry("value", Json.encode_str(Conv.i64_to_str(r.locked_gradle_deps)))]))
     }
 
     var comps: [str] = []
@@ -280,7 +280,7 @@ pub fn encode_cyclonedx_json(r: ComposeOps.ProvenanceReport) -> str {
         Json.entry("version", Json.encode_i64(1)),
         Json.entry("metadata", Json.object([
             Json.entry("tools", Json.array([Json.object([
-                Json.entry("name", Json.encode_str("wanix")),
+                Json.entry("name", Json.encode_str("ingot")),
                 Json.entry("version", Json.encode_str("0.1.0")),
             ])])),
             Json.entry("component", Json.object([
@@ -333,7 +333,7 @@ pub fn encode_slsa_json(r: ComposeOps.ProvenanceReport) -> str {
         Json.entry("predicateType", Json.encode_str("https://slsa.dev/provenance/v1")),
         Json.entry("predicate", Json.object([
             Json.entry("buildDefinition", Json.object([
-                Json.entry("buildType", Json.encode_str("https://wanix.dev/nix-flake-compose/v1")),
+                Json.entry("buildType", Json.encode_str("https://ingot.dev/nix-flake-compose/v1")),
                 Json.entry("externalParameters", Json.object([
                     Json.entry("target", Json.encode_str(r.target)),
                     Json.entry("source", Json.encode_str(r.source_line)),
@@ -345,7 +345,7 @@ pub fn encode_slsa_json(r: ComposeOps.ProvenanceReport) -> str {
             ])),
             Json.entry("runDetails", Json.object([
                 Json.entry("builder", Json.object([
-                    Json.entry("id", Json.encode_str("https://wanix.dev/builder/nix-sandbox/v1")),
+                    Json.entry("id", Json.encode_str("https://ingot.dev/builder/nix-sandbox/v1")),
                 ])),
             ])),
         ])),
@@ -383,7 +383,7 @@ fn tool_res(payload: str, is_err: bool) -> str {
 
 fn tools_list_json() -> str {
     let t_find = Json.object([
-        Json.entry("name", Json.encode_str("wanix_find")),
+        Json.entry("name", Json.encode_str("ingot_find")),
         Json.entry("description", Json.encode_str("Offline <2ms SIMD lookup from binary name (wasm-ld, rg), C header (sqlite3.h), or library (-lraylib) to exact nixpkgs attribute.")),
         Json.entry("inputSchema", Json.object([
             Json.entry("type", Json.encode_str("object")),
@@ -396,7 +396,7 @@ fn tools_list_json() -> str {
         ])),
     ])
     let t_scan = Json.object([
-        Json.entry("name", Json.encode_str("wanix_scan")),
+        Json.entry("name", Json.encode_str("ingot_scan")),
         Json.entry("description", Json.encode_str("Scan a repository's manifests and C #includes to recommend exact nixpkgs packages.")),
         Json.entry("inputSchema", Json.object([
             Json.entry("type", Json.encode_str("object")),
@@ -406,8 +406,8 @@ fn tools_list_json() -> str {
         ])),
     ])
     let t_add = Json.object([
-        Json.entry("name", Json.encode_str("wanix_add")),
-        Json.entry("description", Json.encode_str("Safely add nixpkgs packages to flake.nix (auto-snapshots previous flake.nix & flake.lock into .wanix/wanix.db).")),
+        Json.entry("name", Json.encode_str("ingot_add")),
+        Json.entry("description", Json.encode_str("Safely add nixpkgs packages to flake.nix (auto-snapshots previous flake.nix & flake.lock into .ingot/ingot.db).")),
         Json.entry("inputSchema", Json.object([
             Json.entry("type", Json.encode_str("object")),
             Json.entry("properties", Json.object([
@@ -418,7 +418,7 @@ fn tools_list_json() -> str {
         ])),
     ])
     let t_check = Json.object([
-        Json.entry("name", Json.encode_str("wanix_check_cache")),
+        Json.entry("name", Json.encode_str("ingot_check_cache")),
         Json.entry("description", Json.encode_str("Pre-flight Nix closure & cache.nixos.org narinfo radar: shows local paths, download MB, and cache misses that would compile from source.")),
         Json.entry("inputSchema", Json.object([
             Json.entry("type", Json.encode_str("object")),
@@ -430,7 +430,7 @@ fn tools_list_json() -> str {
         ])),
     ])
     let t_diag = Json.object([
-        Json.entry("name", Json.encode_str("wanix_diagnose")),
+        Json.entry("name", Json.encode_str("ingot_diagnose")),
         Json.entry("description", Json.encode_str("Translate raw Nix build/eval/linker stderr into a 1-line root cause and exact fix (SRI hash mismatch, untracked flake file, missing .dev header/lib/bin, unfree).")),
         Json.entry("inputSchema", Json.object([
             Json.entry("type", Json.encode_str("object")),
@@ -441,7 +441,7 @@ fn tools_list_json() -> str {
         ])),
     ])
     let t_sh2 = Json.object([
-        Json.entry("name", Json.encode_str("wanix_sh2_sync")),
+        Json.entry("name", Json.encode_str("ingot_sh2_sync")),
         Json.entry("description", Json.encode_str("Realize `nix print-dev-env --json` and sync hermetic /nix/store PATH & compiler env vars into sh2.toml [profiles.nix].")),
         Json.entry("inputSchema", Json.object([
             Json.entry("type", Json.encode_str("object")),
@@ -451,8 +451,8 @@ fn tools_list_json() -> str {
         ])),
     ])
     let t_rb = Json.object([
-        Json.entry("name", Json.encode_str("wanix_rollback")),
-        Json.entry("description", Json.encode_str("Roll back flake.nix and flake.lock to the latest (or specified) snapshot saved in .wanix/wanix.db.")),
+        Json.entry("name", Json.encode_str("ingot_rollback")),
+        Json.entry("description", Json.encode_str("Roll back flake.nix and flake.lock to the latest (or specified) snapshot saved in .ingot/ingot.db.")),
         Json.entry("inputSchema", Json.object([
             Json.entry("type", Json.encode_str("object")),
             Json.entry("properties", Json.object([
@@ -462,7 +462,7 @@ fn tools_list_json() -> str {
         ])),
     ])
     let t_compose = Json.object([
-        Json.entry("name", Json.encode_str("wanix_compose")),
+        Json.entry("name", Json.encode_str("ingot_compose")),
         Json.entry("description", Json.encode_str("Dynamically compose an external Git/GitHub repo by URL (even without flake.nix): prefetches source, detects build system & deps, synthesizes ./nix/<name>.nix, wires flake.nix, and runs a build-diagnose-heal loop to produce a working Nix closure.")),
         Json.entry("inputSchema", Json.object([
             Json.entry("type", Json.encode_str("object")),
@@ -486,7 +486,7 @@ fn tools_list_json() -> str {
         ])),
     ])
     let t_oci = Json.object([
-        Json.entry("name", Json.encode_str("wanix_oci")),
+        Json.entry("name", Json.encode_str("ingot_oci")),
         Json.entry("description", Json.encode_str("Wrap any composed package, Java JAR, or plain nixpkgs attribute (e.g. nginx) into a minimal, layered OCI container image (supports linux/amd64, linux/arm64, ports, env, extra packages).")),
         Json.entry("inputSchema", Json.object([
             Json.entry("type", Json.encode_str("object")),
@@ -505,7 +505,7 @@ fn tools_list_json() -> str {
         ])),
     ])
     let t_cache = Json.object([
-        Json.entry("name", Json.encode_str("wanix_cache")),
+        Json.entry("name", Json.encode_str("ingot_cache")),
         Json.entry("description", Json.encode_str("Configure a private Nix binary cache (S3, GCS S3-interop, Artifactory HTTPS, Attic) in flake.nix (`action: setup`) or push signed closures (`action: push`).")),
         Json.entry("inputSchema", Json.object([
             Json.entry("type", Json.encode_str("object")),
@@ -521,8 +521,8 @@ fn tools_list_json() -> str {
         ])),
     ])
     let t_prov = Json.object([
-        Json.entry("name", Json.encode_str("wanix_provenance")),
-        Json.entry("description", Json.encode_str("Generate a Security & Audit Provenance / SBOM report (`format`: json | cyclonedx | slsa) for a flake target, surfacing Artifactory registry policy (wanix.toml), binary caches, source pins, and every transitive /nix/store path + narHash.")),
+        Json.entry("name", Json.encode_str("ingot_provenance")),
+        Json.entry("description", Json.encode_str("Generate a Security & Audit Provenance / SBOM report (`format`: json | cyclonedx | slsa) for a flake target, surfacing Artifactory registry policy (ingot.toml), binary caches, source pins, and every transitive /nix/store path + narHash.")),
         Json.entry("inputSchema", Json.object([
             Json.entry("type", Json.encode_str("object")),
             Json.entry("properties", Json.object([
@@ -551,7 +551,7 @@ pub fn handle_rpc_line!(default_dir: str, line: str) -> str {
             Json.entry("protocolVersion", Json.encode_str("2025-11-25")),
             Json.entry("capabilities", Json.object([Json.entry("tools", Json.object([]))])),
             Json.entry("serverInfo", Json.object([
-                Json.entry("name", Json.encode_str("wanix")),
+                Json.entry("name", Json.encode_str("ingot")),
                 Json.entry("version", Json.encode_str("0.1.0")),
             ])),
         ]))
@@ -566,7 +566,7 @@ pub fn handle_rpc_line!(default_dir: str, line: str) -> str {
         let adir = Str.trim(Json.as_str(Json.get(args, "project_dir")))
         let dir = if len(adir) > 0 { adir } else { default_dir }
 
-        if name == "wanix_find" {
+        if name == "ingot_find" {
             let q = Json.as_str(Json.get(args, "query"))
             let k = if Json.has(args, "top_k") { Json.as_i64(Json.get(args, "top_k")) } else { 8 }
             match Store.find_packages!(dir, q, k) {
@@ -574,11 +574,11 @@ pub fn handle_rpc_line!(default_dir: str, line: str) -> str {
                 Result.Err(e) => return rpc_ok(id_raw, tool_res(e, true)),
             }
         }
-        if name == "wanix_scan" {
+        if name == "ingot_scan" {
             let s = NixOps.scan_repo!(dir)
             return rpc_ok(id_raw, tool_res(encode_scan_json(s), false))
         }
-        if name == "wanix_add" {
+        if name == "ingot_add" {
             let parr = Json.get(args, "packages")
             var pkgs: [str] = []
             if Json.kind(parr) == "array" {
@@ -593,7 +593,7 @@ pub fn handle_rpc_line!(default_dir: str, line: str) -> str {
                 Result.Err(e) => return rpc_ok(id_raw, tool_res(e, true)),
             }
         }
-        if name == "wanix_check_cache" {
+        if name == "ingot_check_cache" {
             let tgt = Json.as_str(Json.get(args, "target"))
             let off = if Json.has(args, "offline") { Json.as_bool(Json.get(args, "offline")) } else { false }
             match Cache.check_flake_cache!(dir, tgt, off) {
@@ -601,12 +601,12 @@ pub fn handle_rpc_line!(default_dir: str, line: str) -> str {
                 Result.Err(e) => return rpc_ok(id_raw, tool_res(e, true)),
             }
         }
-        if name == "wanix_diagnose" {
+        if name == "ingot_diagnose" {
             let err_txt = Json.as_str(Json.get(args, "stderr"))
             let d = Doc.diagnose_error(err_txt)
             return rpc_ok(id_raw, tool_res(encode_diag_json(d), false))
         }
-        if name == "wanix_sh2_sync" {
+        if name == "ingot_sh2_sync" {
             match NixOps.sync_sh2_profile!(dir) {
                 Result.Ok(sr) => return rpc_ok(id_raw, tool_res(Json.object([
                     Json.entry("sh2_path", Json.encode_str(sr.sh2_path)),
@@ -616,7 +616,7 @@ pub fn handle_rpc_line!(default_dir: str, line: str) -> str {
                 Result.Err(e) => return rpc_ok(id_raw, tool_res(e, true)),
             }
         }
-        if name == "wanix_rollback" {
+        if name == "ingot_rollback" {
             let sid = if Json.has(args, "snapshot_id") { Json.as_i64(Json.get(args, "snapshot_id")) } else { 0 }
             match NixOps.rollback_snapshot!(dir, sid) {
                 Result.Ok(sn) => return rpc_ok(id_raw, tool_res(Json.object([
@@ -626,7 +626,7 @@ pub fn handle_rpc_line!(default_dir: str, line: str) -> str {
                 Result.Err(e) => return rpc_ok(id_raw, tool_res(e, true)),
             }
         }
-        if name == "wanix_compose" {
+        if name == "ingot_compose" {
             let url = Json.as_str(Json.get(args, "url"))
             let ref_s = if Json.has(args, "ref") { Json.as_str(Json.get(args, "ref")) } else { "" }
             let nm_s = if Json.has(args, "name") { Json.as_str(Json.get(args, "name")) } else { "" }
@@ -647,7 +647,7 @@ pub fn handle_rpc_line!(default_dir: str, line: str) -> str {
                 Result.Err(e) => return rpc_ok(id_raw, tool_res(e, true)),
             }
         }
-        if name == "wanix_oci" {
+        if name == "ingot_oci" {
             let pkg = Json.as_str(Json.get(args, "package"))
             let arch = if Json.has(args, "arch") { Json.as_str(Json.get(args, "arch")) } else { "" }
             let ep = if Json.has(args, "entrypoint") { Json.as_str(Json.get(args, "entrypoint")) } else { "" }
@@ -673,7 +673,7 @@ pub fn handle_rpc_line!(default_dir: str, line: str) -> str {
                 Result.Err(e) => return rpc_ok(id_raw, tool_res(e, true)),
             }
         }
-        if name == "wanix_cache" {
+        if name == "ingot_cache" {
             let act = Json.as_str(Json.get(args, "action"))
             let url = Json.as_str(Json.get(args, "url"))
             if act == "setup" {
@@ -701,7 +701,7 @@ pub fn handle_rpc_line!(default_dir: str, line: str) -> str {
             }
             return rpc_ok(id_raw, tool_res("unknown action: " + act + " (use setup or push)", true))
         }
-        if name == "wanix_provenance" {
+        if name == "ingot_provenance" {
             let tgt = if Json.has(args, "target") { Json.as_str(Json.get(args, "target")) } else { ".#" }
             let fmt = if Json.has(args, "format") { Str.lower(Str.trim(Json.as_str(Json.get(args, "format")))) } else { "json" }
             match ComposeOps.generate_provenance!(dir, tgt) {

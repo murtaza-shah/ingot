@@ -1,5 +1,5 @@
 {
-  description = "wanix dev environment (managed cleanly by wanix; standard Nix flake)";
+  description = "ingot dev environment (managed cleanly by ingot; standard Nix flake)";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
@@ -13,13 +13,13 @@
       devShells = forAllSystems (pkgs: {
         default = pkgs.mkShell {
           packages = with pkgs; [
-            # wanix:packages:start
+            # ingot:packages:start
             clang
             lld
             sqlite.dev
             pkg-config
             gh
-            # wanix:packages:end
+            # ingot:packages:end
           ];
         };
       });

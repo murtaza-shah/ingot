@@ -20,7 +20,7 @@ extern fn maza_db_col_i64(stmt: Db.Stmt, col: i64) -> i64
 extern fn maza_db_col_f64(stmt: Db.Stmt, col: i64) -> f64
 extern fn maza_db_col_str(stmt: Db.Stmt, col: i64) -> str
 
-// SQLite-backed persistence for wanix (.wanix/wanix.db).
+// SQLite-backed persistence for ingot (.ingot/ingot.db).
 // Stores flake snapshots (for instant rollback), closure history, custom package entries,
 // and the learned 256-dim F32x4 SIMD NCM search brain.
 pub struct Snapshot {
@@ -107,11 +107,11 @@ fn b64_to_u8(s: str) -> U8Buf {
 }
 
 pub fn open_store!(project_dir: str) -> Result<Db.Db, str> {
-    let wdir = project_dir + "/.wanix"
+    let wdir = project_dir + "/.ingot"
     if !Fs.exists!(wdir) {
         let _ = Fs.mkdir_all!(wdir)?
     }
-    let db = Db.open!(wdir + "/wanix.db")?
+    let db = Db.open!(wdir + "/ingot.db")?
     let _ = Db.exec!(db, "PRAGMA journal_mode=WAL")
     let _ = Db.exec!(db, "PRAGMA synchronous=NORMAL")
     let _ = Db.exec!(db, "CREATE TABLE IF NOT EXISTS Snapshots (id INTEGER PRIMARY KEY AUTOINCREMENT, label TEXT NOT NULL, flake_nix TEXT NOT NULL, flake_lock TEXT NOT NULL, closure_bytes INTEGER NOT NULL DEFAULT 0, created_ms INTEGER NOT NULL)")?

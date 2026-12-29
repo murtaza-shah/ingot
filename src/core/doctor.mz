@@ -7,7 +7,7 @@ pub struct Diagnosis {
     kind: str,            // "untracked_file", "sri_hash_mismatch", "missing_header", "missing_lib", "missing_bin", "unfree", "attr_missing", "dynamic_elf", "infinite_recursion", "unknown"
     title: str,
     explanation: str,
-    fix_cmd: str,         // e.g. "git add helper.nix" or "wanix add sqlite.dev pkg-config"
+    fix_cmd: str,         // e.g. "git add helper.nix" or "ingot add sqlite.dev pkg-config"
     suggested_pkgs: [str],
     old_hash: str,        // populated for sri_hash_mismatch
     new_hash: str,        // populated for sri_hash_mismatch
@@ -73,7 +73,7 @@ pub fn diagnose_error(stderr: str) -> Diagnosis {
                 kind: "sri_hash_mismatch",
                 title: "SRI Hash Mismatch",
                 explanation: "Fixed-output derivation hash drifted: expected '${old_h}' but Nix computed '${new_h}'.",
-                fix_cmd: "Replace '${old_h}' with '${new_h}' (or run `wanix doctor --fix`)",
+                fix_cmd: "Replace '${old_h}' with '${new_h}' (or run `ingot doctor --fix`)",
                 suggested_pkgs: [],
                 old_hash: old_h,
                 new_hash: new_h,
@@ -142,9 +142,9 @@ pub fn diagnose_error(stderr: str) -> Diagnosis {
                 pkgs = push(pkgs, "pkg-config")
             }
             let fix = if len(pkg) > 0 {
-                "wanix add " + pkg + " pkg-config"
+                "ingot add " + pkg + " pkg-config"
             } else {
-                "wanix find " + hdr
+                "ingot find " + hdr
             }
             return Diagnosis {
                 kind: "missing_header",
@@ -177,7 +177,7 @@ pub fn diagnose_error(stderr: str) -> Diagnosis {
                 kind: "missing_lib",
                 title: "Missing pkg-config Package (" + pc + ")",
                 explanation: "pkg-config could not locate '${pc}.pc' in buildInputs.",
-                fix_cmd: if len(pkg) > 0 { "wanix add " + pkg + " pkg-config" } else { "wanix find " + pc },
+                fix_cmd: if len(pkg) > 0 { "ingot add " + pkg + " pkg-config" } else { "ingot find " + pc },
                 suggested_pkgs: pkgs,
                 old_hash: "",
                 new_hash: "",
@@ -226,9 +226,9 @@ pub fn diagnose_error(stderr: str) -> Diagnosis {
                     }
                 }
                 let fix = if len(pkg) > 0 {
-                    if kind == "missing_lib" { "wanix add " + pkg + " pkg-config" } else { "wanix add " + pkg }
+                    if kind == "missing_lib" { "ingot add " + pkg + " pkg-config" } else { "ingot add " + pkg }
                 } else {
-                    "wanix find " + needle
+                    "ingot find " + needle
                 }
                 return Diagnosis {
                     kind: kind,
@@ -265,7 +265,7 @@ pub fn diagnose_error(stderr: str) -> Diagnosis {
             kind: "missing_lib",
             title: "Missing Linker Library (-l" + lib_name + ")",
             explanation: "Linker could not locate -l${lib_name} in NIX_LDFLAGS / devShell buildInputs.",
-            fix_cmd: if len(pkg) > 0 { "wanix add " + pkg + " pkg-config" } else { "wanix find " + lib_name },
+            fix_cmd: if len(pkg) > 0 { "ingot add " + pkg + " pkg-config" } else { "ingot find " + lib_name },
             suggested_pkgs: pkgs,
             old_hash: "",
             new_hash: "",
@@ -283,7 +283,7 @@ pub fn diagnose_error(stderr: str) -> Diagnosis {
             kind: "missing_lib",
             title: "Missing Runtime Shared Library (" + so + ")",
             explanation: "Binary dynamically links ${so} which is not in LD_LIBRARY_PATH or RPATH.",
-            fix_cmd: if len(pkg) > 0 { "wanix add " + pkg } else { "wanix find " + so },
+            fix_cmd: if len(pkg) > 0 { "ingot add " + pkg } else { "ingot find " + so },
             suggested_pkgs: pkgs,
             old_hash: "",
             new_hash: "",
@@ -314,7 +314,7 @@ pub fn diagnose_error(stderr: str) -> Diagnosis {
                     kind: "missing_bin",
                     title: "Missing Binary in DevShell (" + bin + ")",
                     explanation: "Command '${bin}' is not on PATH inside the current Nix shell.",
-                    fix_cmd: if len(pkg) > 0 { "wanix add " + pkg } else { "wanix find " + bin },
+                    fix_cmd: if len(pkg) > 0 { "ingot add " + pkg } else { "ingot find " + bin },
                     suggested_pkgs: pkgs,
                     old_hash: "",
                     new_hash: "",
@@ -333,7 +333,7 @@ pub fn diagnose_error(stderr: str) -> Diagnosis {
             kind: "attr_missing",
             title: "Unknown Nixpkgs Attribute '" + attr + "'",
             explanation: if len(did_mean) > 0 { "Attribute '${attr}' not found. Nix suggests: ${did_mean}." } else { "Attribute '${attr}' does not exist in this nixpkgs revision." },
-            fix_cmd: "wanix find " + attr,
+            fix_cmd: "ingot find " + attr,
             suggested_pkgs: [],
             old_hash: "",
             new_hash: "",
@@ -375,7 +375,7 @@ pub fn diagnose_error(stderr: str) -> Diagnosis {
     return Diagnosis {
         kind: "unknown",
         title: "Unclassified Nix Error",
-        explanation: "No built-in Nix error pattern matched. Run `wanix find <symbol>` if a package is missing.",
+        explanation: "No built-in Nix error pattern matched. Run `ingot find <symbol>` if a package is missing.",
         fix_cmd: "Inspect stderr or run with `--show-trace`",
         suggested_pkgs: [],
         old_hash: "",

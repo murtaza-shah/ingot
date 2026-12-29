@@ -10,7 +10,7 @@ import src.store as Store
 
 // Imperative Nix & Repo Operations:
 // - Repo scanner (reads directory + C #includes)
-// - Safe flake.nix init / add / remove (auto-snapshots to .wanix/wanix.db before every mutation!)
+// - Safe flake.nix init / add / remove (auto-snapshots to .ingot/ingot.db before every mutation!)
 // - Rollback to any saved snapshot
 // - Doctor runner (--fix auto-runs `git add` on untracked flake files or patches SRI hashes!)
 // - Safe `flake.lock` update vetting (preview input commit diffs before keeping!)
@@ -125,7 +125,7 @@ pub fn read_flake_lock!(project_dir: str) -> str {
     }
 }
 
-// Snapshot current flake.nix + flake.lock into .wanix/wanix.db before any edit!
+// Snapshot current flake.nix + flake.lock into .ingot/ingot.db before any edit!
 pub fn snapshot_current!(project_dir: str, label: str) {
     let fnix = read_flake_nix!(project_dir)
     if len(fnix) == 0 {
@@ -198,7 +198,7 @@ pub fn rollback_snapshot!(project_dir: str, snap_id: i64) -> Result<Store.Snapsh
     } else {
         let all = Store.list_snapshots!(db, 1)
         if len(all) == 0 {
-            return Result.Err("no snapshots saved yet in .wanix/wanix.db")
+            return Result.Err("no snapshots saved yet in .ingot/ingot.db")
         }
         all[0]
     }
@@ -333,7 +333,7 @@ pub fn vet_flake_update!(project_dir: str, apply: bool) -> Result<VetResult, str
     let msg = if changed == 0 {
         "All flake.lock inputs are already up to date."
     } else if apply {
-        "Updated " + Conv.i64_to_str(changed) + " flake.lock input(s) (previous lock saved in .wanix snapshot)."
+        "Updated " + Conv.i64_to_str(changed) + " flake.lock input(s) (previous lock saved in .ingot snapshot)."
     } else {
         "Previewed " + Conv.i64_to_str(changed) + " input update(s) (dry-run; flake.lock restored — pass --apply or press 'U' to keep)."
     }

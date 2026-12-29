@@ -14,29 +14,29 @@ import src.store as Store
 import src.tui as Tui
 
 fn print_help!() {
-    Io.println!("wanix — ergonomic Nix sidecar (lazygit-style TUI + <2ms lookup + cache radar + doctor + sh2 bridge)")
+    Io.println!("ingot — ergonomic Nix sidecar (lazygit-style TUI + <2ms lookup + cache radar + doctor + sh2 bridge)")
     Io.println!("")
     Io.println!("Usage:")
-    Io.println!("  wanix [dir]                                  Open interactive TUI (default: current directory)")
-    Io.println!("  wanix init [--dir D] [--force]               Scan repo & generate clean multi-system flake.nix")
-    Io.println!("  wanix scan [--dir D] [--json]                Detect toolchains & C #includes -> nixpkgs")
-    Io.println!("  wanix find <query> [--top N] [--json]        <2ms offline binary/header/lib -> nixpkgs search")
-    Io.println!("  wanix teach <query> <attr>                   Teach local SIMD brain a custom alias")
-    Io.println!("  wanix add <pkg...> [--dir D]                 Add packages to flake.nix (auto-snapshots)")
-    Io.println!("  wanix remove <pkg...> [--dir D]              Remove packages from flake.nix (auto-snapshots)")
-    Io.println!("  wanix compose <url> [--subdir S] [--oci] [--jdk J] [--build-flags F]  Compose & build any Git repo")
-    Io.println!("  wanix oci <pkg> [--arch linux/amd64] [--jar glob]                     Wrap pkg/JAR/WAR as OCI image")
-    Io.println!("  wanix cache setup <url> [pubkey]             Wire S3/GCS/Artifactory substituter into flake.nix")
-    Io.println!("  wanix cache push <dest> [target]             Sign & push Nix closure to S3/GCS/file binary cache")
-    Io.println!("  wanix provenance <target> [--format cyclonedx|slsa|json]  Export SBOM / SLSA provenance & Artifactory audit")
-    Io.println!("  wanix check [target] [--offline] [--json]    Pre-flight cache.nixos.org miss & closure radar")
-    Io.println!("  wanix doctor [--fix] [-- <cmd...>]           Diagnose Nix errors (or run & auto-fix command)")
-    Io.println!("  wanix vet [--apply] [--dir D] [--json]       Preview/vet `nix flake update` lock diffs safely")
-    Io.println!("  wanix rollback [id] [--dir D]                Restore previous flake.nix + flake.lock snapshot")
-    Io.println!("  wanix sh2-sync [--dir D]                     Sync Nix devShell into sh2.toml [profiles.nix]")
-    Io.println!("  wanix index [--dir D]                        Index local /nix/store binaries into SQLite")
-    Io.println!("  wanix stats [--dir D]                        Show catalog, snapshots, brain steps")
-    Io.println!("  wanix mcp [--dir D]                          Run stdio MCP server for coding agents")
+    Io.println!("  ingot [dir]                                  Open interactive TUI (default: current directory)")
+    Io.println!("  ingot init [--dir D] [--force]               Scan repo & generate clean multi-system flake.nix")
+    Io.println!("  ingot scan [--dir D] [--json]                Detect toolchains & C #includes -> nixpkgs")
+    Io.println!("  ingot find <query> [--top N] [--json]        <2ms offline binary/header/lib -> nixpkgs search")
+    Io.println!("  ingot teach <query> <attr>                   Teach local SIMD brain a custom alias")
+    Io.println!("  ingot add <pkg...> [--dir D]                 Add packages to flake.nix (auto-snapshots)")
+    Io.println!("  ingot remove <pkg...> [--dir D]              Remove packages from flake.nix (auto-snapshots)")
+    Io.println!("  ingot compose <url> [--subdir S] [--oci] [--jdk J] [--build-flags F]  Compose & build any Git repo")
+    Io.println!("  ingot oci <pkg> [--arch linux/amd64] [--jar glob]                     Wrap pkg/JAR/WAR as OCI image")
+    Io.println!("  ingot cache setup <url> [pubkey]             Wire S3/GCS/Artifactory substituter into flake.nix")
+    Io.println!("  ingot cache push <dest> [target]             Sign & push Nix closure to S3/GCS/file binary cache")
+    Io.println!("  ingot provenance <target> [--format cyclonedx|slsa|json]  Export SBOM / SLSA provenance & Artifactory audit")
+    Io.println!("  ingot check [target] [--offline] [--json]    Pre-flight cache.nixos.org miss & closure radar")
+    Io.println!("  ingot doctor [--fix] [-- <cmd...>]           Diagnose Nix errors (or run & auto-fix command)")
+    Io.println!("  ingot vet [--apply] [--dir D] [--json]       Preview/vet `nix flake update` lock diffs safely")
+    Io.println!("  ingot rollback [id] [--dir D]                Restore previous flake.nix + flake.lock snapshot")
+    Io.println!("  ingot sh2-sync [--dir D]                     Sync Nix devShell into sh2.toml [profiles.nix]")
+    Io.println!("  ingot index [--dir D]                        Index local /nix/store binaries into SQLite")
+    Io.println!("  ingot stats [--dir D]                        Show catalog, snapshots, brain steps")
+    Io.println!("  ingot mcp [--dir D]                          Run stdio MCP server for coding agents")
 }
 
 fn has_flag(args: [str], flag: str) -> bool {
@@ -88,12 +88,12 @@ fn main!() {
     let args = Os.args!()
     let cwd = Os.cwd!()
 
-    // Bare `wanix` or `wanix <directory>` opens the lazygit-style interactive TUI!
+    // Bare `ingot` or `ingot <directory>` opens the lazygit-style interactive TUI!
     if len(args) == 1 {
         match Tui.run_tui!(cwd) {
             Result.Ok(_) => {},
             Result.Err(e) => {
-                Io.eprintln!("wanix tui: " + e)
+                Io.eprintln!("ingot tui: " + e)
                 Os.exit!(1)
             },
         }
@@ -109,7 +109,7 @@ fn main!() {
         match Tui.run_tui!(target_dir) {
             Result.Ok(_) => {},
             Result.Err(e) => {
-                Io.eprintln!("wanix tui: " + e)
+                Io.eprintln!("ingot tui: " + e)
                 Os.exit!(1)
             },
         }
@@ -152,7 +152,7 @@ fn main!() {
                     let pk = Str.join(pair.0.recommended_pkgs, ", ")
                     Io.println!("Created standard multi-system ${pair.1}")
                     Io.println!("  packages: ${pk}")
-                    Io.println!("  next:     `nix develop` or `wanix check` or `wanix` (TUI)")
+                    Io.println!("  next:     `nix develop` or `ingot check` or `ingot` (TUI)")
                 }
             },
             Result.Err(e) => {
@@ -165,7 +165,7 @@ fn main!() {
 
     if cmd == "find" {
         if len(args) < 3 {
-            Io.eprintln!("usage: wanix find <binary|header|lib|name> [--top N] [--json]")
+            Io.eprintln!("usage: ingot find <binary|header|lib|name> [--top N] [--json]")
             Os.exit!(1)
         }
         let q = args[2]
@@ -176,7 +176,7 @@ fn main!() {
                 if want_json {
                     Io.println!(Mcp.encode_hits_json(pair.0, pair.1))
                 } else {
-                    Io.println!("wanix find \"${q}\" (${pair.1}us offline SIMD):")
+                    Io.println!("ingot find \"${q}\" (${pair.1}us offline SIMD):")
                     for h in pair.0 {
                         let extra = if len(h.bins) > 0 { "bins: " + h.bins } else { h.summary }
                         Io.println!("  ${h.attr}  [${h.match_reason}]  — ${extra}")
@@ -193,7 +193,7 @@ fn main!() {
 
     if cmd == "teach" {
         if len(args) < 4 {
-            Io.eprintln!("usage: wanix teach <query> <nixpkgs_attr>")
+            Io.eprintln!("usage: ingot teach <query> <nixpkgs_attr>")
             Os.exit!(1)
         }
         match Store.teach_package!(dir, args[2], args[3]) {
@@ -220,7 +220,7 @@ fn main!() {
             i += 1
         }
         if len(pkgs) == 0 {
-            Io.eprintln!("usage: wanix ${cmd} <pkg1> [pkg2 ...]")
+            Io.eprintln!("usage: ingot ${cmd} <pkg1> [pkg2 ...]")
             Os.exit!(1)
         }
         if cmd == "add" {
@@ -251,7 +251,7 @@ fn main!() {
 
     if cmd == "compose" {
         if len(args) < 3 || Str.starts_with(args[2], "--") {
-            Io.eprintln!("usage: wanix compose <url> [--ref R] [--name N] [--subdir S] [--oci] [--submodules] [--lfs] [--jdk attr] [--mvn-flags F] [--gradle-task T] [--build-flags F] [--max-retries K] [--dry-run] [--dir D] [--json]")
+            Io.eprintln!("usage: ingot compose <url> [--ref R] [--name N] [--subdir S] [--oci] [--submodules] [--lfs] [--jdk attr] [--mvn-flags F] [--gradle-task T] [--build-flags F] [--max-retries K] [--dry-run] [--dir D] [--json]")
             Os.exit!(1)
         }
         let url = args[2]
@@ -275,7 +275,7 @@ fn main!() {
                 if want_json {
                     Io.println!(Mcp.encode_compose_json(res))
                 } else {
-                    Io.println!("wanix compose ${res.name} [${res.strategy} — ${res.builder_label}]:")
+                    Io.println!("ingot compose ${res.name} [${res.strategy} — ${res.builder_label}]:")
                     if res.status == "ok" {
                         Io.println!("  out:  ${res.out_path}")
                         if len(res.oci_image_path) > 0 {
@@ -297,7 +297,7 @@ fn main!() {
                             Io.println!("  fix:    ${res.last_diagnosis.fix_cmd}")
                         }
                         if len(res.derivation_path) > 0 {
-                            Io.println!("  draft:  ${res.derivation_path} (edit & run `nix build .#${res.name}` or `wanix rollback`)")
+                            Io.println!("  draft:  ${res.derivation_path} (edit & run `nix build .#${res.name}` or `ingot rollback`)")
                         }
                         if len(Str.trim(res.stderr_tail)) > 0 {
                             Io.println!("  stderr:")
@@ -319,7 +319,7 @@ fn main!() {
 
     if cmd == "oci" {
         if len(args) < 3 || Str.starts_with(args[2], "--") {
-            Io.eprintln!("usage: wanix oci <pkg> [--arch linux/amd64|linux/arm64] [--entrypoint E] [--jar glob] [--port P] [--env K=V] [--with pkg] [--dry-run] [--dir D] [--json]")
+            Io.eprintln!("usage: ingot oci <pkg> [--arch linux/amd64|linux/arm64] [--entrypoint E] [--jar glob] [--port P] [--env K=V] [--with pkg] [--dry-run] [--dir D] [--json]")
             Os.exit!(1)
         }
         let pkg = args[2]
@@ -335,7 +335,7 @@ fn main!() {
                 if want_json {
                     Io.println!(Mcp.encode_oci_json(res))
                 } else {
-                    Io.println!("wanix oci ${res.pkg_name} -> ${res.image_attr} [${res.status}]:")
+                    Io.println!("ingot oci ${res.pkg_name} -> ${res.image_attr} [${res.status}]:")
                     Io.println!("  file:       ${res.file_path}")
                     Io.println!("  target:     ${res.build_target}")
                     Io.println!("  entrypoint: ${res.entrypoint}")
@@ -359,13 +359,13 @@ fn main!() {
 
     if cmd == "cache" {
         if len(args) < 3 {
-            Io.eprintln!("usage: wanix cache setup <url> [pubkey] [--dir D] | wanix cache push <dest> [target] [--secret-key path] [--dir D]")
+            Io.eprintln!("usage: ingot cache setup <url> [pubkey] [--dir D] | ingot cache push <dest> [target] [--secret-key path] [--dir D]")
             Os.exit!(1)
         }
         let sub = args[2]
         if sub == "setup" {
             if len(args) < 4 {
-                Io.eprintln!("usage: wanix cache setup <substituter-url> [public-key] [--dir D]")
+                Io.eprintln!("usage: ingot cache setup <substituter-url> [public-key] [--dir D]")
                 Os.exit!(1)
             }
             let url = args[3]
@@ -378,7 +378,7 @@ fn main!() {
         }
         if sub == "push" {
             if len(args) < 4 {
-                Io.eprintln!("usage: wanix cache push <dest-url> [target] [--secret-key path] [--dir D]")
+                Io.eprintln!("usage: ingot cache push <dest-url> [target] [--secret-key path] [--dir D]")
                 Os.exit!(1)
             }
             let dest = args[3]
@@ -514,7 +514,7 @@ fn main!() {
                 },
             }
         } else {
-            // Read Nix stderr from stdin (e.g. `nix build 2>&1 | wanix doctor`)
+            // Read Nix stderr from stdin (e.g. `nix build 2>&1 | ingot doctor`)
             var lines: [str] = []
             while true {
                 match Io.read_line!() {
@@ -586,7 +586,7 @@ fn main!() {
             Result.Ok(db) => {
                 let n = Store.index_local_nix_store!(db, 500)
                 Store.set_meta!(db, "store_indexed", "1")
-                Io.println!("Indexed ${n} local /nix/store packages into .wanix/wanix.db")
+                Io.println!("Indexed ${n} local /nix/store packages into .ingot/ingot.db")
             },
             Result.Err(e) => {
                 Io.eprintln!("error: " + e)
@@ -599,7 +599,7 @@ fn main!() {
     if cmd == "stats" {
         match Store.get_stats!(dir) {
             Result.Ok(st) => {
-                Io.println!("wanix stats (${dir}):")
+                Io.println!("ingot stats (${dir}):")
                 Io.println!("  curated catalog: ${st.catalog_entries} pkgs")
                 Io.println!("  /nix/store idx:  ${st.store_entries} pkgs")
                 Io.println!("  snapshots:       ${st.snapshots}")

@@ -1,4 +1,4 @@
-name = "wanix"
+name = "ingot"
 version = "0.0.2"
 entry = "src/main.mz"
 target = "host"
