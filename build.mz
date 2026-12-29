@@ -1,0 +1,267 @@
+import std.Fs
+import std.Io
+import std.Os
+import std.Str
+
+// WANix build & release automation (mirrors maza's hybrid CI + local MacBook release pattern).
+// Usage: maza run build.mz -- <command> [args]
+
+const MAZA_TOML_PATH: str = "maza.toml"
+const REPO_SLUG: str = "murtaza-shah/wanix"
+
+fn normalize_version(raw: str) -> Result<str, str> {
+    var s = Str.trim(raw)
+    if Str.starts_with(s, "v") || Str.starts_with(s, "V") {
+        s = Str.substr(s, 1, len(s) - 1)
+    }
+    if len(s) == 0 {
+        return Result.Err("empty version")
+    }
+    let parts = Str.split(s, ".")
+    if len(parts) != 3 {
+        return Result.Err("expected semver X.Y.Z, got '${raw}'")
+    }
+    return Result.Ok(s)
+}
+
+expect {
+    match normalize_version("v0.1.0") {
+        Result.Ok(v) => v == "0.1.0",
+        Result.Err(_) => false,
+    }
+}
+
+fn read_manifest_version(toml: str) -> Result<str, str> {
+    for raw in Str.lines(toml) {
+        let t = Str.trim(raw)
+        if Str.starts_with(t, "version") && Str.contains(t, "=") {
+            let eq = Str.find(t, "=")
+            var v = Str.trim(Str.substr(t, eq + 1, len(t) - eq - 1))
+            v = Str.replace(v, "\"", "")
+            v = Str.replace(v, "'", "")
+            return normalize_version(v)
+        }
+    }
+    return Result.Err("version not found in maza.toml")
+}
+
+expect {
+    match read_manifest_version("name = \"wanix\"\nversion = \"0.1.0\"\n") {
+        Result.Ok(v) => v == "0.1.0",
+        Result.Err(_) => false,
+    }
+}
+
+fn patch_maza_toml(toml: str, ver: str) -> Result<str, str> {
+    var out: [str] = []
+    var replaced = false
+    for raw in Str.lines(toml) {
+        let t = Str.trim(raw)
+        if !replaced && Str.starts_with(t, "version") && Str.contains(t, "=") {
+            out = push(out, "version = \"${ver}\"")
+            replaced = true
+        } else {
+            out = push(out, raw)
+        }
+    }
+    if !replaced {
+        return Result.Err("version line not found in maza.toml")
+    }
+    return Result.Ok(Str.join(out, "\n") + "\n")
+}
+
+expect {
+    match patch_maza_toml("name = \"wanix\"\nversion = \"0.1.0\"\n", "0.2.0") {
+        Result.Ok(s) => Str.contains(s, "version = \"0.2.0\""),
+        Result.Err(_) => false,
+    }
+}
+
+fn merge_sha256sums(existing: str, filename: str, digest: str) -> str {
+    var out: [str] = []
+    var replaced = false
+    for raw in Str.lines(existing) {
+        let t = Str.trim(raw)
+        if t == "" {
+            continue
+        }
+        if Str.ends_with(t, "  ${filename}") || Str.ends_with(t, " ${filename}") {
+            out = push(out, "${digest}  ${filename}")
+            replaced = true
+        } else {
+            out = push(out, t)
+        }
+    }
+    if !replaced {
+        out = push(out, "${digest}  ${filename}")
+    }
+    return Str.join(out, "\n") + "\n"
+}
+
+expect {
+    let m = merge_sha256sums("aaa  wanix-v0.1.0-linux-amd64.tar.gz\n", "wanix-v0.1.0-macos-arm64.tar.gz", "bbb")
+    Str.contains(m, "aaa  wanix-v0.1.0-linux-amd64.tar.gz") && Str.contains(m, "bbb  wanix-v0.1.0-macos-arm64.tar.gz")
+}
+
+fn run_ok!(spec: Os.ExecSpec, label: str) -> Result<Os.ExecOutput, str> {
+    let out = Os.exec_with!(spec)?
+    if out.status != 0 {
+        let detail = if len(Str.trim(out.stderr)) > 0 { Str.trim(out.stderr) } else { Str.trim(out.stdout) }
+        return Result.Err("${label} failed (exit ${out.status}): ${detail}")
+    }
+    return Result.Ok(out)
+}
+
+fn cmd_build!() -> Result<i64, str> {
+    let cwd = Os.cwd!()
+    let out = run_ok!(Os.cmd("bash", ["build.sh"]) |> Os.with_cwd(cwd), "build.sh")?
+    if len(Str.trim(out.stdout)) > 0 {
+        Io.println!(Str.trim(out.stdout))
+    }
+    return Result.Ok(0)
+}
+
+fn cmd_test!() -> Result<i64, str> {
+    let cwd = Os.cwd!()
+    let rc = Os.cmd("maza", ["test", "tests/wanix_test.mz"]) |> Os.with_cwd(cwd) |> Os.exec_interactive_with!?
+    if rc != 0 {
+        return Result.Err("wanix test suite failed (exit ${rc})")
+    }
+    return Result.Ok(0)
+}
+
+fn cmd_bump!(raw_tag: str) -> Result<i64, str> {
+    let ver = normalize_version(raw_tag)?
+    let tag = "v${ver}"
+    let cur = Fs.read_file!(MAZA_TOML_PATH)?
+    let next = patch_maza_toml(cur, ver)?
+    let _ = Fs.write_file!(MAZA_TOML_PATH, next)?
+    Io.println!("bumped wanix to ${tag} (${MAZA_TOML_PATH})")
+    return Result.Ok(0)
+}
+
+fn cmd_ship!(raw_tag: str) -> Result<i64, str> {
+    let ver = normalize_version(raw_tag)?
+    let tag = "v${ver}"
+    let _ = cmd_bump!(ver)?
+    let st = run_ok!(Os.cmd("git", ["status", "--porcelain", MAZA_TOML_PATH]), "git status")?
+    if Str.trim(st.stdout) != "" {
+        let _ = run_ok!(Os.cmd("git", ["add", MAZA_TOML_PATH]), "git add")?
+        let _ = run_ok!(Os.cmd("git", ["commit", "-m", "release: ${tag}"]), "git commit")?
+        let _ = run_ok!(Os.cmd("git", ["push"]), "git push")?
+    }
+    let _ = run_ok!(Os.cmd("git", ["tag", "-a", tag, "-m", tag]), "git tag")?
+    let _ = run_ok!(Os.cmd("git", ["push", "origin", tag]), "git push tag")?
+    Io.println!("shipped ${tag} (Linux builds will run in GitHub Actions; run `maza run build.mz -- release-mac ${tag}` to attach macos-arm64)")
+    return Result.Ok(0)
+}
+
+fn cmd_release_mac!(raw_tag: str, dry_run: bool) -> Result<i64, str> {
+    if Os.os() != "macos" || Os.arch() != "arm64" {
+        return Result.Err("release-mac must be run on macos-arm64 (detected ${Os.os()}-${Os.arch()})")
+    }
+    let ver = if Str.trim(raw_tag) != "" {
+        normalize_version(raw_tag)?
+    } else {
+        read_manifest_version(Fs.read_file!(MAZA_TOML_PATH)?)?
+    }
+    let tag = "v${ver}"
+    let cwd = Os.cwd!()
+
+    // 1. Verify tests + build optimized release binary locally
+    let _ = cmd_test!()?
+    let _ = cmd_build!()?
+    let _ = run_ok!(Os.cmd("./bin/wanix", ["--help"]) |> Os.with_cwd(cwd), "smoke test bin/wanix")?
+
+    // 2. Package tarball & compute SHA-256
+    let tmp = Fs.temp_dir!("wanix-mac-rel-")?
+    defer { let _ = Fs.remove_all!(tmp) }
+    let fname = "wanix-${tag}-macos-arm64.tar.gz"
+    let archive = "${tmp}/${fname}"
+    let _ = run_ok!(Os.cmd("tar", ["-czf", archive, "-C", "bin", "wanix"]) |> Os.with_cwd(cwd), "tar wanix archive")?
+    let sha = Fs.hash_file!(archive)?
+    Io.println!("packaged ${fname} (sha256:${sha})")
+
+    if dry_run {
+        Io.println!("dry-run: skipping gh release upload for ${tag}")
+        return Result.Ok(0)
+    }
+
+    // 3. Merge SHA256SUMS.txt from existing release (or create release if not yet present)
+    let sums_path = "${tmp}/SHA256SUMS.txt"
+    let check_rel = Os.cmd("gh", ["release", "view", tag, "--repo", REPO_SLUG]) |> Os.exec_with!?
+    if check_rel.status != 0 {
+        let _ = Fs.write_file!(sums_path, merge_sha256sums("", fname, sha))?
+        let _ = run_ok!(
+            Os.cmd("gh", ["release", "create", tag, archive, sums_path, "--repo", REPO_SLUG, "--title", "WANix ${tag}", "--generate-notes"]),
+            "gh release create"
+        )?
+        Io.println!("created release ${REPO_SLUG} ${tag} with ${fname} + SHA256SUMS.txt")
+        return Result.Ok(0)
+    }
+
+    let _ = Os.cmd("gh", ["release", "download", tag, "--repo", REPO_SLUG, "--pattern", "SHA256SUMS.txt", "--dir", tmp]) |> Os.exec_with!
+    let prev_sums = match Fs.read_file!(sums_path) {
+        Result.Ok(s) => s,
+        Result.Err(_) => "",
+    }
+    let _ = Fs.write_file!(sums_path, merge_sha256sums(prev_sums, fname, sha))?
+    let _ = run_ok!(
+        Os.cmd("gh", ["release", "upload", tag, archive, sums_path, "--repo", REPO_SLUG, "--clobber"]),
+        "gh release upload"
+    )?
+    Io.println!("uploaded ${fname} + SHA256SUMS.txt to ${REPO_SLUG} ${tag}")
+    return Result.Ok(0)
+}
+
+fn print_usage!() {
+    Io.println!("usage: maza run build.mz -- <command> [args]")
+    Io.println!("")
+    Io.println!("commands:")
+    Io.println!("  build                           Build optimized ./bin/wanix via build.sh")
+    Io.println!("  test                            Run tests/wanix_test.mz")
+    Io.println!("  bump <tag>                      Update version in maza.toml")
+    Io.println!("  ship <tag>                      Bump maza.toml, commit, tag v<ver>, and push")
+    Io.println!("  release-mac [tag] [--dry-run]   Build & upload macos-arm64 tarball from local MacBook")
+}
+
+fn main!() -> i64 {
+    let args = Os.args!()
+    if len(args) < 2 {
+        print_usage!()
+        return 0
+    }
+    let cmd = args[1]
+    let res = if cmd == "build" {
+        cmd_build!()
+    } else if cmd == "test" {
+        cmd_test!()
+    } else if cmd == "bump" {
+        if len(args) < 3 { Result.Err("usage: bump <tag>") } else { cmd_bump!(args[2]) }
+    } else if cmd == "ship" {
+        if len(args) < 3 { Result.Err("usage: ship <tag>") } else { cmd_ship!(args[2]) }
+    } else if cmd == "release-mac" {
+        var tag = ""
+        var dry_run = false
+        var i = 2
+        while i < len(args) {
+            if args[i] == "--dry-run" {
+                dry_run = true
+            } else if !Str.starts_with(args[i], "--") && tag == "" {
+                tag = args[i]
+            }
+            i += 1
+        }
+        cmd_release_mac!(tag, dry_run)
+    } else {
+        print_usage!()
+        Result.Ok(0)
+    }
+    match res {
+        Result.Ok(rc) => return rc,
+        Result.Err(e) => {
+            Io.eprintln!("build.mz error: " + e)
+            return 1
+        },
+    }
+}

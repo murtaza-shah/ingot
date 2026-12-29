@@ -1,0 +1,120 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions: {}
+
+env:
+  MAZA_VERSION: v0.0.28
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: linux-amd64
+          - os: ubuntu-24.04-arm
+            target: linux-arm64
+          # macos-arm64 is built locally on Apple Silicon & uploaded via:
+          #   maza run build.mz -- release-mac <tag>
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install system dependencies (Linux)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld libsqlite3-dev sqlite3
+
+      - name: Install Maza ${{ env.MAZA_VERSION }}
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          archive="maza-${MAZA_VERSION}-${TARGET}.tar.gz"
+          url="https://github.com/murtaza-shah/maza/releases/download/${MAZA_VERSION}/${archive}"
+          mkdir -p "$HOME/.local/bin"
+          curl -fL --retry 3 "$url" | tar -xz -C "$HOME/.local/bin"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/bin/maza" --version
+
+      - name: Run unit tests
+        run: maza test tests/wanix_test.mz
+
+      - name: Build release binary
+        run: |
+          ./build.sh
+          ./bin/wanix --help
+
+      - name: Package release archive
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          mkdir -p dist
+          archive="dist/wanix-${GITHUB_REF_NAME}-${TARGET}.tar.gz"
+          tar -czf "$archive" -C bin wanix
+          ls -lh "$archive"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: wanix-${{ matrix.target }}
+          path: dist/*.tar.gz
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS
+        run: |
+          cd dist
+          sha256sum *.tar.gz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          cat > /tmp/release_notes.md <<EOF
+          ## WANix ${GITHUB_REF_NAME} — Wrapper Around Nix
+
+          Each archive contains a single standalone \`wanix\` binary.
+
+          ### Install
+
+          \`\`\`sh
+          # Example for macos-arm64 (replace target with linux-amd64 or linux-arm64)
+          curl -fL "https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}/wanix-${GITHUB_REF_NAME}-macos-arm64.tar.gz" | tar -xz
+          sudo mv wanix /usr/local/bin/wanix
+          wanix --help
+          \`\`\`
+          EOF
+
+          gh release create "${GITHUB_REF_NAME}" dist/* \
+            --repo "${GITHUB_REPOSITORY}" \
+            --title "WANix ${GITHUB_REF_NAME}" \
+            --notes-file /tmp/release_notes.md \
+            --generate-notes
