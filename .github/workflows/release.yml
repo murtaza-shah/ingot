@@ -42,11 +42,16 @@ jobs:
       - name: Install Maza ${{ env.MAZA_VERSION }}
         env:
           TARGET: ${{ matrix.target }}
+          GH_TOKEN: ${{ secrets.MAZA_RELEASE_TOKEN || secrets.GITHUB_TOKEN }}
         run: |
           archive="maza-${MAZA_VERSION}-${TARGET}.tar.gz"
-          url="https://github.com/murtaza-shah/maza/releases/download/${MAZA_VERSION}/${archive}"
-          mkdir -p "$HOME/.local/bin"
-          curl -fL --retry 3 "$url" | tar -xz -C "$HOME/.local/bin"
+          mkdir -p "$HOME/.local/bin" /tmp/maza-dl
+          gh release download "${MAZA_VERSION}" \
+            --repo murtaza-shah/maza \
+            --pattern "${archive}" \
+            --dir /tmp/maza-dl
+          tar -xzf "/tmp/maza-dl/${archive}" -C "$HOME/.local/bin"
+          rm -rf /tmp/maza-dl
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           "$HOME/.local/bin/maza" --version
 
@@ -94,11 +99,36 @@ jobs:
           sha256sum *.tar.gz > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
-      - name: Create GitHub Release
+      - name: Publish or Update GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          cat > /tmp/release_notes.md <<EOF
+          if gh release view "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            # Release already exists (e.g. created by local release-mac) — merge SHA256SUMS.txt & upload!
+            mkdir -p /tmp/existing
+            gh release download "${GITHUB_REF_NAME}" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --pattern "SHA256SUMS.txt" \
+              --dir /tmp/existing || true
+            if [ -f /tmp/existing/SHA256SUMS.txt ]; then
+              python3 -c '
+          import pathlib
+          merged = {}
+          for p in ["/tmp/existing/SHA256SUMS.txt", "dist/SHA256SUMS.txt"]:
+              for ln in pathlib.Path(p).read_text().splitlines():
+                  ln = ln.strip()
+                  if not ln: continue
+                  parts = ln.split()
+                  if len(parts) >= 2: merged[parts[-1]] = f"{parts[0]}  {parts[-1]}"
+          pathlib.Path("dist/SHA256SUMS.txt").write_text("\n".join(merged[k] for k in sorted(merged)) + "\n")
+          '
+            fi
+            cat dist/SHA256SUMS.txt
+            gh release upload "${GITHUB_REF_NAME}" dist/* \
+              --repo "${GITHUB_REPOSITORY}" \
+              --clobber
+          else
+            cat > /tmp/release_notes.md <<EOF
           ## WANix ${GITHUB_REF_NAME} — Wrapper Around Nix
 
           Each archive contains a single standalone \`wanix\` binary.
@@ -113,8 +143,9 @@ jobs:
           \`\`\`
           EOF
 
-          gh release create "${GITHUB_REF_NAME}" dist/* \
-            --repo "${GITHUB_REPOSITORY}" \
-            --title "WANix ${GITHUB_REF_NAME}" \
-            --notes-file /tmp/release_notes.md \
-            --generate-notes
+            gh release create "${GITHUB_REF_NAME}" dist/* \
+              --repo "${GITHUB_REPOSITORY}" \
+              --title "WANix ${GITHUB_REF_NAME}" \
+              --notes-file /tmp/release_notes.md \
+              --generate-notes
+          fi
