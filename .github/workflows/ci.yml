@@ -1,0 +1,123 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  schedule:
+    - cron: '0 6 * * *' # Nightly dogfood E2E check
+  workflow_dispatch:
+
+permissions: {}
+
+env:
+  MAZA_VERSION: v0.0.28
+
+jobs:
+  unit-tests:
+    name: Unit Tests & Build (linux-amd64)
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld libsqlite3-dev sqlite3
+
+      - name: Install Maza ${{ env.MAZA_VERSION }}
+        env:
+          GH_TOKEN: ${{ secrets.MAZA_RELEASE_TOKEN || secrets.GITHUB_TOKEN }}
+        run: |
+          archive="maza-${MAZA_VERSION}-linux-amd64.tar.gz"
+          mkdir -p "$HOME/.local/bin" /tmp/maza-dl
+          gh release download "${MAZA_VERSION}" \
+            --repo murtaza-shah/maza \
+            --pattern "${archive}" \
+            --dir /tmp/maza-dl
+          tar -xzf "/tmp/maza-dl/${archive}" -C "$HOME/.local/bin"
+          rm -rf /tmp/maza-dl
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/bin/maza" --version
+
+      - name: Run build.mz & wanix unit tests
+        run: |
+          maza test build.mz
+          maza test tests/wanix_test.mz
+
+      - name: Build release binary
+        run: |
+          ./build.sh
+          ./bin/wanix --help
+
+      - name: Upload built wanix binary
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: wanix-linux-amd64
+          path: bin/wanix
+          retention-days: 1
+
+  dogfood-e2e:
+    name: Dogfood E2E (compose + OCI + Docker + SBOM/SLSA)
+    needs: unit-tests
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Download built wanix binary
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: wanix-linux-amd64
+          path: bin
+
+      - name: Make wanix executable
+        run: chmod +x bin/wanix
+
+      - name: Install Determinate Nix
+        uses: DeterminateSystems/nix-installer-action@main
+
+      - name: Enable Magic Nix Cache
+        uses: DeterminateSystems/magic-nix-cache-action@main
+
+      - name: Dogfood wanix compose --oci, Docker run, and provenance
+        run: |
+          set -euo pipefail
+          WANIX="$(pwd)/bin/wanix"
+          WORK="$(mktemp -d)"
+          cd "$WORK"
+          git init -q
+          git config user.name "wanix-ci"
+          git config user.email "ci@wanix.dev"
+
+          "$WANIX" init --dir .
+          "$WANIX" compose https://github.com/junegunn/fzf --ref v0.56.3 --oci --json --dir . > compose.json
+          cat compose.json
+
+          status="$(jq -r '.status' compose.json)"
+          out_path="$(jq -r '.out_path' compose.json)"
+          oci_path="$(jq -r '.oci_image_path' compose.json)"
+          test "$status" = "ok"
+          test -x "$out_path/bin/fzf"
+          "$out_path/bin/fzf" --version
+
+          # Verify emitted distroless OCI image loads and executes cleanly in Docker
+          test -f "$oci_path"
+          loaded="$(docker load < "$oci_path" | awk '/Loaded image:/ {print $3}')"
+          echo "Loaded OCI image: $loaded"
+          docker run --rm "$loaded" --version
+
+          # Verify CycloneDX 1.5 SBOM & SLSA v1.0 provenance export
+          "$WANIX" provenance .#fzf-image --format cyclonedx --dir . > sbom.cdx.json
+          "$WANIX" provenance .#fzf-image --format slsa --dir . > provenance.slsa.json
+          jq -e '.bomFormat == "CycloneDX" and (.components | length) > 0' sbom.cdx.json
+          jq -e '.predicateType == "https://slsa.dev/provenance/v1" and (.predicate.buildDefinition.resolvedDependencies | length) > 0' provenance.slsa.json
