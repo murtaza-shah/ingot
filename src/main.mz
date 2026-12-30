@@ -26,7 +26,7 @@ fn print_help!() {
     Io.println!("  ingot remove <pkg...> [--dir D]              Remove packages from flake.nix (auto-snapshots)")
     Io.println!("  ingot compose <url> [--subdir S] [--oci] [--jdk J] [--build-flags F]  Compose & build any Git repo")
     Io.println!("  ingot oci <pkg> [--arch linux/amd64] [--jar glob]                     Wrap pkg/JAR/WAR as OCI image")
-    Io.println!("  ingot stack [name] [--native|--bundle|--oci-bundle] [--pkgs a,b]      Fuse composed repos into one stack")
+    Io.println!("  ingot stack [name] [--entry F] [--with P] [--native|--bundle|--oci-bundle]  Fuse composed repos into one stack")
     Io.println!("  ingot cache setup <url> [pubkey]             Wire S3/GCS/Artifactory substituter into flake.nix")
     Io.println!("  ingot cache push <dest> [target]             Sign & push Nix closure to S3/GCS/file binary cache")
     Io.println!("  ingot provenance <target> [--format cyclonedx|slsa|json]  Export SBOM / SLSA provenance & Artifactory audit")
@@ -379,10 +379,12 @@ fn main!() {
                 if len(t) > 0 { explicit_pkgs = push(explicit_pkgs, t) }
             }
         }
+        let entry_rel = flag_val(args, "--entry", "")
+        let withs = flag_vals(args, "--with")
         let arch = flag_val(args, "--arch", "")
         let dry_run = has_flag(args, "--dry-run")
         for mode in modes {
-            match ComposeOps.build_stack!(dir, sname, mode, explicit_pkgs, arch, dry_run) {
+            match ComposeOps.build_stack_ext!(dir, sname, mode, explicit_pkgs, entry_rel, withs, arch, dry_run) {
                 Result.Ok(res) => {
                     // For --oci-bundle, also export a unified CycloneDX 1.5 SBOM into the bundle dir when possible
                     var sbom_file = ""

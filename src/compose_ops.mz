@@ -1352,9 +1352,32 @@ pub fn build_stack!(
     arch: str,
     dry_run: bool
 ) -> Result<StackResult, str> {
+    return build_stack_ext!(project_dir, raw_name, mode_raw, explicit_pkgs, "", [], arch, dry_run)
+}
+
+pub fn build_stack_ext!(
+    project_dir: str,
+    raw_name: str,
+    mode_raw: str,
+    explicit_pkgs: [str],
+    raw_entry: str,
+    extra_pkgs: [str],
+    arch: str,
+    dry_run: bool
+) -> Result<StackResult, str> {
     let fpath = project_dir + "/flake.nix"
     if !Fs.exists!(fpath) {
         return Result.Err("flake.nix not found in ${project_dir}. Run `ingot compose <url>` first.")
+    }
+    var entry_rel = Str.trim(raw_entry)
+    if Str.starts_with(entry_rel, "./") {
+        entry_rel = Str.substr(entry_rel, 2, len(entry_rel) - 2)
+    }
+    if len(entry_rel) > 0 {
+        if !Fs.exists!(project_dir + "/" + entry_rel) {
+            return Result.Err("stack entrypoint not found: " + entry_rel)
+        }
+        ensure_git_intent_to_add!(project_dir, entry_rel)
     }
     let cur = Fs.read_file!(fpath)?
     var pkgs_list: [str] = []
@@ -1389,7 +1412,7 @@ pub fn build_stack!(
     }
     let stack_attr = if Str.ends_with(base_name, "-stack") { base_name } else { base_name + "-stack" }
     let rel_nix = "nix/" + stack_attr + ".nix"
-    let stack_nix = Comp.generate_stack_native_nix(stack_attr, pkgs_list)
+    let stack_nix = Comp.generate_stack_native_nix_ext(stack_attr, pkgs_list, entry_rel, extra_pkgs)
 
     if mode == "native" {
         if dry_run {

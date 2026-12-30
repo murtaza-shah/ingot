@@ -485,6 +485,12 @@ fn test_dynamic_composition_core!() {
     let snix = Comp.generate_stack_native_nix("ai-stack", listed)
     Test.assert_true!(Str.contains(snix, "pkgs.writeShellApplication"), "native stack uses writeShellApplication")
     Test.assert_true!(Str.contains(snix, "runtimeInputs = [ pkgs.coreutils ] ++ stackPkgs;"), "native stack fuses stackPkgs")
+    Test.assert_true!(Str.contains(snix, "ca-certificates.crt"), "native stack respects host CA store before falling back to cacert")
+
+    let enix = Comp.generate_stack_native_nix_ext("yt-crawl-stack", listed, "./src/yt_crawl.py", ["ffmpeg-headless"])
+    Test.assert_true!(Str.contains(enix, "pkgs.python3"), "stack --entry .py auto-includes pkgs.python3")
+    Test.assert_true!(Str.contains(enix, "pkgs.ffmpeg-headless"), "stack --with includes extra nixpkgs runtimeInput")
+    Test.assert_true!(Str.contains(enix, "exec python3 $" + "{../src/yt_crawl.py} \"$@\""), "stack --entry wires python3 entrypoint")
 
     let bnix = Comp.generate_stack_bundle_nix("ai-stack", "ai-stack")
     Test.assert_true!(Str.contains(bnix, "pkgs.pkgsStatic.nix-user-chroot"), "bundle uses static musl nix-user-chroot")
