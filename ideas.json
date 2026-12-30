@@ -1,0 +1,16 @@
+{
+  "ideas": [
+    {
+      "id": "dew-distroless-oci-sbom",
+      "title": "Distroless OCI Container + CycloneDX SBOM + SLSA Attestation for dew",
+      "repos": ["ingot", "dew"],
+      "status": "backlog",
+      "summary": "Use ingot to build and publish a tiny (~15-25 MB) distroless ghcr.io/murtaza-shah/dew OCI image (dew + dew-ts + dew-vm + minimal git + cacert) with CycloneDX 1.5 SBOM and SLSA v1.0 provenance on every dew release.",
+      "why": [
+        "Unblocks enterprise AppSec/procurement where curl|sh from GitHub is blocked in CI (mirror into Artifactory/ECR/ACR, scan with Trivy/Wiz/Xray, verify SBOM).",
+        "Opens non-GitHub CI platforms (GitLab CI image:, Jenkins, Tekton, Buildkite, air-gapped runners) while keeping GitHub action.yml as composite for fast startup and dew mutate host-toolchain access.",
+        "Live dogfooding proof point connecting ingot and dew."
+      ]
+    }
+  ]
+}

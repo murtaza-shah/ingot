@@ -26,6 +26,7 @@ fn print_help!() {
     Io.println!("  ingot remove <pkg...> [--dir D]              Remove packages from flake.nix (auto-snapshots)")
     Io.println!("  ingot compose <url> [--subdir S] [--oci] [--jdk J] [--build-flags F]  Compose & build any Git repo")
     Io.println!("  ingot oci <pkg> [--arch linux/amd64] [--jar glob]                     Wrap pkg/JAR/WAR as OCI image")
+    Io.println!("  ingot stack [name] [--native|--oci-bundle] [--pkgs a,b] [--arch A]    Fuse composed repos into one stack")
     Io.println!("  ingot cache setup <url> [pubkey]             Wire S3/GCS/Artifactory substituter into flake.nix")
     Io.println!("  ingot cache push <dest> [target]             Sign & push Nix closure to S3/GCS/file binary cache")
     Io.println!("  ingot provenance <target> [--format cyclonedx|slsa|json]  Export SBOM / SLSA provenance & Artifactory audit")
@@ -66,7 +67,7 @@ fn fmt_mb(bytes: i64) -> str {
 }
 
 fn is_known_cmd(c: str) -> bool {
-    return c == "init" || c == "scan" || c == "find" || c == "teach" || c == "add" || c == "remove" || c == "rm" || c == "compose" || c == "oci" || c == "cache" || c == "provenance" || c == "check" || c == "doctor" || c == "vet" || c == "rollback" || c == "sh2-sync" || c == "index" || c == "stats" || c == "mcp" || c == "help" || c == "-h" || c == "--help"
+    return c == "init" || c == "scan" || c == "find" || c == "teach" || c == "add" || c == "remove" || c == "rm" || c == "compose" || c == "oci" || c == "stack" || c == "cache" || c == "provenance" || c == "check" || c == "doctor" || c == "vet" || c == "rollback" || c == "sh2-sync" || c == "index" || c == "stats" || c == "mcp" || c == "help" || c == "-h" || c == "--help"
 }
 
 fn flag_vals(args: [str], flag: str) -> [str] {
@@ -347,6 +348,65 @@ fn main!() {
                     } else {
                         Io.println!("  note:       ${res.note}")
                     }
+                }
+            },
+            Result.Err(e) => {
+                Io.eprintln!("error: " + e)
+                Os.exit!(1)
+            },
+        }
+        return
+    }
+
+    if cmd == "stack" {
+        var sname = ""
+        if len(args) >= 3 && !Str.starts_with(args[2], "--") {
+            sname = args[2]
+        }
+        let mode = if has_flag(args, "--oci-bundle") { "oci_bundle" } else { "native" }
+        let pkgs_csv = flag_val(args, "--pkgs", "")
+        var explicit_pkgs: [str] = []
+        if len(Str.trim(pkgs_csv)) > 0 {
+            for p in Str.split(pkgs_csv, ",") {
+                let t = Str.trim(p)
+                if len(t) > 0 { explicit_pkgs = push(explicit_pkgs, t) }
+            }
+        }
+        let arch = flag_val(args, "--arch", "")
+        let dry_run = has_flag(args, "--dry-run")
+        match ComposeOps.build_stack!(dir, sname, mode, explicit_pkgs, arch, dry_run) {
+            Result.Ok(res) => {
+                // For --oci-bundle, also export a unified CycloneDX 1.5 SBOM into the bundle dir when possible
+                var sbom_file = ""
+                if res.mode == "oci_bundle" && !dry_run && len(res.bundle_dir) > 0 && len(res.packages) > 0 {
+                    match ComposeOps.generate_provenance!(dir, ".#" + res.packages[0]) {
+                        Result.Ok(rep) => {
+                            let sp = dir + "/" + res.bundle_dir + "/sbom.cdx.json"
+                            match Fs.write_file!(sp, Mcp.encode_cyclonedx_json(rep)) {
+                                Result.Ok(_) => { sbom_file = res.bundle_dir + "/sbom.cdx.json" },
+                                Result.Err(_) => {},
+                            }
+                        },
+                        Result.Err(_) => {},
+                    }
+                }
+                Io.println!("ingot stack ${res.name} [${res.mode} — ${res.status}]:")
+                Io.println!("  packages: " + Str.join(res.packages, ", "))
+                Io.println!("  file:     ${res.file_path}")
+                if len(res.out_path) > 0 {
+                    Io.println!("  out:      ${res.out_path} (${res.elapsed_ms}ms)")
+                }
+                if len(res.bundle_dir) > 0 {
+                    Io.println!("  bundle:   ${res.bundle_dir} (${res.elapsed_ms}ms)")
+                }
+                if len(sbom_file) > 0 {
+                    Io.println!("  sbom:     ${sbom_file}")
+                }
+                if res.status == "dry_run" {
+                    Io.println!("")
+                    Io.println!(res.stack_nix)
+                } else if len(res.note) > 0 {
+                    Io.println!("  next:     ${res.note}")
                 }
             },
             Result.Err(e) => {

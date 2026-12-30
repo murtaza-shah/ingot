@@ -440,6 +440,28 @@ pub fn upsert_nix_config(nix_src: str, sub_url: str, pub_key: str) -> Result<str
     return Result.Ok(Str.substr(nix_src, 0, cut_in) + block + "\n\n" + Str.substr(nix_src, cut_in, len(nix_src) - cut_in))
 }
 
+// List composed package attribute names wired between COMPOSED_START and COMPOSED_END (excluding *-image and *-stack).
+pub fn list_composed_packages(nix_src: str) -> [str] {
+    var out: [str] = []
+    let s_idx = Str.find(nix_src, COMPOSED_START)
+    let e_idx = Str.find(nix_src, COMPOSED_END)
+    if s_idx < 0 || e_idx <= s_idx {
+        return out
+    }
+    let mid = Str.substr(nix_src, s_idx + len(COMPOSED_START), e_idx - (s_idx + len(COMPOSED_START)))
+    for raw_line in Str.lines(mid) {
+        let line = Str.trim(raw_line)
+        if len(line) == 0 || Str.starts_with(line, "#") { continue }
+        let eq = Str.find(line, "=")
+        if eq <= 0 { continue }
+        let name = Str.trim(Str.substr(line, 0, eq))
+        if len(name) == 0 { continue }
+        if Str.ends_with(name, "-image") || Str.ends_with(name, "-stack") { continue }
+        out = push_unique(out, name)
+    }
+    return out
+}
+
 // Parse package attrs from either a ingot-marked flake.nix OR any hand-written flake.nix!
 pub fn parse_flake_packages(nix_src: str) -> [str] {
     var out: [str] = []

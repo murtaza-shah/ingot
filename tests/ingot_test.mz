@@ -62,6 +62,25 @@ fn test_nix_error_doctor!() {
     let d10 = Doc.diagnose_error("checking for perl... no\nconfigure: error: Perl not found")
     Test.assert_eq!(d10.kind, "missing_bin", "detects autoconf missing Perl")
     Test.assert_true!(Str.contains(d10.fix_cmd, "perl"), "maps Perl -> perl")
+
+    // 8. CMake find_package errors (e.g. llama.cpp / duckdb)
+    let d11 = Doc.diagnose_error("CMake Error at FindPackageHandleStandardArgs.cmake:230:\n  Could NOT find CURL (missing: CURL_LIBRARY CURL_INCLUDE_DIR)")
+    Test.assert_eq!(d11.kind, "missing_lib", "detects CMake missing CURL as missing_lib")
+    Test.assert_true!(d11.auto_fixable, "CMake CURL is auto-fixable")
+    Test.assert_true!(Str.contains(d11.fix_cmd, "curl.dev"), "maps CMake CURL -> curl.dev")
+
+    let d12 = Doc.diagnose_error("Could not find a package configuration file provided by \"OpenSSL\"")
+    Test.assert_eq!(d12.kind, "missing_lib", "detects CMake config package OpenSSL")
+    Test.assert_true!(Str.contains(d12.fix_cmd, "openssl.dev"), "maps CMake OpenSSL -> openssl.dev")
+
+    let d13 = Doc.diagnose_error("CMake Error: Could NOT find Git (missing: GIT_EXECUTABLE)")
+    Test.assert_eq!(d13.kind, "missing_bin", "detects CMake missing Git as missing_bin")
+    Test.assert_true!(Str.contains(d13.fix_cmd, "git"), "maps CMake Git -> git")
+
+    // 9. GCC 15+/16 C23 keyword compatibility
+    let d14 = Doc.diagnose_error("c.h:456:23: error: 'bool' cannot be defined via 'typedef'\nnote: 'bool' is a keyword with '-std=c23' onwards")
+    Test.assert_eq!(d14.kind, "c23_compat", "detects GCC C23 bool typedef incompatibility")
+    Test.assert_true!(d14.auto_fixable, "C23 compat is auto-fixable")
 }
 
 fn test_flake_generation_editing_lock_diff_and_sh2!() {
@@ -455,4 +474,20 @@ fn test_dynamic_composition_core!() {
     })
     Test.assert_true!(Str.contains(spa_oci, "pkgs.nginx"), "static web OCI bundles nginx")
     Test.assert_true!(Str.contains(spa_oci, "try_files"), "static web OCI configures SPA nginx root")
+
+    // 14. Multi-repo stack synthesis (`ingot stack --native` & `--oci-bundle`)
+    let sample_flake_stack = "      packages = forAllSystems (pkgs: {\n        # ingot:composed:start\n        llama-cpp = inputs.llama-cpp.packages.$" + "{pkgs.stdenv.hostPlatform.system}.default;\n        whisper-cpp = pkgs.callPackage ./nix/whisper-cpp.nix { };\n        whisper-cpp-image = pkgs.callPackage ./nix/whisper-cpp-image.nix { };\n        ai-stack = pkgs.callPackage ./nix/ai-stack.nix { };\n        # ingot:composed:end\n      });\n"
+    let listed = Flake.list_composed_packages(sample_flake_stack)
+    Test.assert_eq!(len(listed), 2, "list_composed_packages skips *-image and *-stack")
+    Test.assert_eq!(listed[0], "llama-cpp", "lists llama-cpp")
+    Test.assert_eq!(listed[1], "whisper-cpp", "lists whisper-cpp")
+
+    let snix = Comp.generate_stack_native_nix("ai-stack", listed)
+    Test.assert_true!(Str.contains(snix, "pkgs.writeShellApplication"), "native stack uses writeShellApplication")
+    Test.assert_true!(Str.contains(snix, "runtimeInputs = [ pkgs.coreutils ] ++ stackPkgs;"), "native stack fuses stackPkgs")
+
+    let cyaml = Comp.generate_stack_compose_yaml("ai-stack", listed)
+    Test.assert_true!(Str.contains(cyaml, "llama-cpp:"), "compose.yaml includes llama-cpp service")
+    Test.assert_true!(Str.contains(cyaml, "whisper-cpp:"), "compose.yaml includes whisper-cpp service")
+    Test.assert_true!(Str.contains(cyaml, "ai-stack-net:"), "compose.yaml wires shared bridge network")
 }

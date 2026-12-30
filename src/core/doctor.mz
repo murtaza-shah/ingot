@@ -62,6 +62,49 @@ fn find_pkg_for_needle(needle: str) -> str {
     return ""
 }
 
+fn find_lib_pkg_for_needle(needle: str) -> str {
+    let nlo = Str.lower(Str.trim(needle))
+    if len(nlo) == 0 {
+        return ""
+    }
+    // 1. Exact library / .dev match (so CMake `CURL` -> `curl.dev`, `OpenSSL` -> `openssl.dev`).
+    for p in Cat.curated_catalog() {
+        if p.category != "lib" && !Str.ends_with(p.attr, ".dev") { continue }
+        let alo = Str.lower(p.attr)
+        let llo = " " + Str.lower(p.libs) + " "
+        if alo == nlo || alo == nlo + ".dev" || Str.contains(llo, " " + nlo + " ") {
+            return p.attr
+        }
+    }
+    // 2. Exact tool / CLI binary match (so CMake `Git` -> `git`, not substring `libgit2`).
+    for p in Cat.curated_catalog() {
+        let alo = Str.lower(p.attr)
+        let blo = " " + Str.lower(p.bins) + " "
+        if alo == nlo || Str.contains(blo, " " + nlo + " ") {
+            return p.attr
+        }
+    }
+    // 3. Substring match on library entries.
+    for p in Cat.curated_catalog() {
+        if p.category != "lib" && !Str.ends_with(p.attr, ".dev") { continue }
+        let llo = " " + Str.lower(p.libs) + " "
+        if Str.contains(llo, nlo) {
+            return p.attr
+        }
+    }
+    return find_pkg_for_needle(needle)
+}
+
+fn is_lib_attr(attr: str) -> bool {
+    if Str.ends_with(attr, ".dev") { return true }
+    for p in Cat.curated_catalog() {
+        if p.attr == attr {
+            return p.category == "lib" || p.category == "gfx"
+        }
+    }
+    return false
+}
+
 // Diagnose any Nix build / develop / eval / compiler stderr trace.
 pub fn diagnose_error(stderr: str) -> Diagnosis {
     // 1. SRI Hash Mismatch (one of the #1 daily Nix annoyances!)
@@ -242,6 +285,62 @@ pub fn diagnose_error(stderr: str) -> Diagnosis {
                     auto_fixable: len(pkg) > 0,
                 }
             }
+        }
+    }
+
+    // 4d. CMake missing package (`Could NOT find CURL (missing: ...)`, `Could not find a package configuration file provided by "Foo"`, `By not providing "FindFoo.cmake"`)
+    if Str.contains(stderr, "Could NOT find ") || Str.contains(stderr, "package configuration file provided by \"") || Str.contains(stderr, "By not providing \"Find") {
+        var cm_pkg = ""
+        if Str.contains(stderr, "Could NOT find ") {
+            let ci = Str.find(stderr, "Could NOT find ") + 15
+            let rest = Str.substr(stderr, ci, len(stderr) - ci)
+            let lines = Str.lines(rest)
+            let first = if len(lines) > 0 { Str.trim(lines[0]) } else { "" }
+            let parts = Str.split(first, " ")
+            if len(parts) > 0 {
+                cm_pkg = Str.replace(Str.replace(Str.replace(Str.trim(parts[0]), "(", ""), ":", ""), ",", "")
+            }
+        } else if Str.contains(stderr, "package configuration file provided by \"") {
+            cm_pkg = extract_between(stderr, "package configuration file provided by \"", "\"")
+        } else if Str.contains(stderr, "By not providing \"Find") {
+            cm_pkg = extract_between(stderr, "By not providing \"Find", ".cmake\"")
+        }
+        if len(cm_pkg) > 0 {
+            let pkg = find_lib_pkg_for_needle(cm_pkg)
+            var pkgs: [str] = []
+            if len(pkg) > 0 { pkgs = push(pkgs, pkg) }
+            let kind = if len(pkg) > 0 && !is_lib_attr(pkg) { "missing_bin" } else { "missing_lib" }
+            let fix = if len(pkg) > 0 {
+                if kind == "missing_lib" { "ingot add " + pkg + " pkg-config" } else { "ingot add " + pkg }
+            } else {
+                "ingot find " + cm_pkg
+            }
+            return Diagnosis {
+                kind: kind,
+                title: "CMake Missing Package (" + cm_pkg + ")",
+                explanation: "CMake find_package(${cm_pkg}) failed because '${cm_pkg}' was not found in buildInputs.",
+                fix_cmd: fix,
+                suggested_pkgs: pkgs,
+                old_hash: "",
+                new_hash: "",
+                untracked_path: "",
+                auto_fixable: len(pkg) > 0,
+            }
+        }
+    }
+
+    // 4e. GCC 15+/16 C23 keyword incompatibility (`'bool' cannot be defined via 'typedef'` / `is a keyword with '-std=c23' onwards`)
+    if Str.contains(stderr, "'bool' cannot be defined via 'typedef'") || Str.contains(stderr, "is a keyword with '-std=c23' onwards") {
+        return Diagnosis {
+            kind: "c23_compat",
+            title: "C23 Keyword Compatibility (GCC 15+/16)",
+            explanation: "Legacy C codebase defines 'bool' or other C23 keywords under GCC's default -std=gnu23.",
+            fix_cmd: "Add `NIX_CFLAGS_COMPILE = \"-std=gnu17\";` to the derivation.",
+            suggested_pkgs: [],
+            old_hash: "",
+            new_hash: "",
+            untracked_path: "",
+            auto_fixable: true,
         }
     }
 

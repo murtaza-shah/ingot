@@ -1326,3 +1326,177 @@ pub fn compose_repo_opts!(
         stderr_tail: tail_lines(last_err, 20),
     })
 }
+
+pub struct StackResult {
+    status: str,            // "ok", "dry_run", "partial"
+    name: str,
+    mode: str,              // "native" | "oci_bundle"
+    packages: [str],
+    file_path: str,
+    stack_nix: str,
+    out_path: str,
+    bundle_dir: str,
+    compose_yaml_path: str,
+    oci_paths: [str],
+    elapsed_ms: i64,
+    note: str,
+}
+
+// Fuse multiple composed packages in flake.nix into one zero-Docker native launcher (`--native`)
+// or an air-gapped OCI + compose.yaml + unified SBOM bundle (`--oci-bundle`).
+pub fn build_stack!(
+    project_dir: str,
+    raw_name: str,
+    mode_raw: str,
+    explicit_pkgs: [str],
+    arch: str,
+    dry_run: bool
+) -> Result<StackResult, str> {
+    let fpath = project_dir + "/flake.nix"
+    if !Fs.exists!(fpath) {
+        return Result.Err("flake.nix not found in ${project_dir}. Run `ingot compose <url>` first.")
+    }
+    let cur = Fs.read_file!(fpath)?
+    var pkgs_list: [str] = []
+    if len(explicit_pkgs) > 0 {
+        for ep in explicit_pkgs {
+            let t = Str.trim(ep)
+            if len(t) > 0 { pkgs_list = push(pkgs_list, t) }
+        }
+    } else {
+        pkgs_list = Flake.list_composed_packages(cur)
+    }
+    if len(pkgs_list) == 0 {
+        return Result.Err("No composed packages found in flake.nix. Compose at least one repo with `ingot compose <url>` first.")
+    }
+
+    let mode = if mode_raw == "oci_bundle" || mode_raw == "oci-bundle" { "oci_bundle" } else { "native" }
+    let base_name = if len(Str.trim(raw_name)) > 0 {
+        Comp.sanitize_pkg_name(raw_name)
+    } else {
+        let segs = Str.split(project_dir, "/")
+        var last_seg = "ingot"
+        for s in segs {
+            if len(Str.trim(s)) > 0 { last_seg = s }
+        }
+        Comp.sanitize_pkg_name(last_seg) + "-stack"
+    }
+    let stack_attr = if Str.ends_with(base_name, "-stack") { base_name } else { base_name + "-stack" }
+    let rel_nix = "nix/" + stack_attr + ".nix"
+    let stack_nix = Comp.generate_stack_native_nix(stack_attr, pkgs_list)
+
+    if mode == "native" {
+        if dry_run {
+            return Result.Ok(StackResult {
+                status: "dry_run",
+                name: stack_attr,
+                mode: "native",
+                packages: pkgs_list,
+                file_path: rel_nix,
+                stack_nix: stack_nix,
+                out_path: "",
+                bundle_dir: "",
+                compose_yaml_path: "",
+                oci_paths: [],
+                elapsed_ms: 0,
+                note: "dry-run preview",
+            })
+        }
+        NixOps.snapshot_current!(project_dir, "before stack " + stack_attr)
+        let nix_dir = project_dir + "/nix"
+        if !Fs.is_dir!(nix_dir) {
+            let _ = Fs.mkdir_all!(nix_dir)?
+        }
+        let _ = Fs.write_file!(project_dir + "/" + rel_nix, stack_nix)?
+        ensure_git_intent_to_add!(project_dir, rel_nix)
+
+        var refs: [str] = []
+        for p in pkgs_list {
+            refs = push(refs, "self.packages.$" + "{pkgs.stdenv.hostPlatform.system}." + p)
+        }
+        let rhs = "pkgs.callPackage ./" + rel_nix + " { stackPkgs = [ " + Str.join(refs, " ") + " ]; }"
+        let next_flake = Flake.upsert_composed_package_opts(cur, stack_attr, rhs, "", "", false, false)?
+        let _ = Fs.write_file!(fpath, next_flake)?
+        ensure_git_intent_to_add!(project_dir, "flake.nix")
+
+        let bres = build_target_once!(project_dir, ".#" + stack_attr)?
+        if !bres.0 {
+            return Result.Err("stack build failed (.#" + stack_attr + "): " + tail_lines(bres.2, 12))
+        }
+        return Result.Ok(StackResult {
+            status: "ok",
+            name: stack_attr,
+            mode: "native",
+            packages: pkgs_list,
+            file_path: rel_nix,
+            stack_nix: stack_nix,
+            out_path: bres.1,
+            bundle_dir: "",
+            compose_yaml_path: "",
+            oci_paths: [],
+            elapsed_ms: bres.3,
+            note: "Run `nix run .#" + stack_attr + " -- list` or `nix run .#" + stack_attr + " -- run <cmd>`",
+        })
+    }
+
+    // Mode 2: `--oci-bundle` (distroless OCI images + compose.yaml + README.txt)
+    let t0 = Time.now_ms!()
+    let bundle_rel = "dist/" + stack_attr + "-oci-bundle"
+    let bundle_dir = project_dir + "/" + bundle_rel
+    let compose_yaml = Comp.generate_stack_compose_yaml(stack_attr, pkgs_list)
+    if dry_run {
+        return Result.Ok(StackResult {
+            status: "dry_run",
+            name: stack_attr,
+            mode: "oci_bundle",
+            packages: pkgs_list,
+            file_path: bundle_rel + "/compose.yaml",
+            stack_nix: compose_yaml,
+            out_path: "",
+            bundle_dir: bundle_rel,
+            compose_yaml_path: bundle_rel + "/compose.yaml",
+            oci_paths: [],
+            elapsed_ms: 0,
+            note: "dry-run preview (compose.yaml)",
+        })
+    }
+
+    let img_dir = bundle_dir + "/images"
+    let _ = Fs.mkdir_all!(img_dir)?
+    var oci_paths: [str] = []
+    var load_cmds: [str] = []
+    for p in pkgs_list {
+        let ores = compose_oci_ext!(project_dir, p, arch, "", "", [], [], [], false)?
+        if len(ores.out_path) > 0 && Fs.exists!(ores.out_path) {
+            let dst = img_dir + "/" + Comp.sanitize_pkg_name(p) + ".tar.gz"
+            let cp = Os.cmd("cp", ["-f", ores.out_path, dst]) |> Os.exec_with!?
+            if cp.status == 0 {
+                oci_paths = push(oci_paths, bundle_rel + "/images/" + Comp.sanitize_pkg_name(p) + ".tar.gz")
+                load_cmds = push(load_cmds, "docker load < images/" + Comp.sanitize_pkg_name(p) + ".tar.gz")
+            }
+        }
+    }
+
+    let cy_path = bundle_dir + "/compose.yaml"
+    let _ = Fs.write_file!(cy_path, compose_yaml)?
+    let readme = "# " + stack_attr + " Air-Gapped OCI Bundle (generated by ingot stack)\n\n" +
+        "Load images:\n  " + Str.join(load_cmds, "\n  ") + "\n\n" +
+        "Start stack:\n  docker compose up -d\n"
+    let _ = Fs.write_file!(bundle_dir + "/README.txt", readme)?
+
+    let elapsed = Time.now_ms!() - t0
+    return Result.Ok(StackResult {
+        status: if len(oci_paths) == len(pkgs_list) { "ok" } else { "partial" },
+        name: stack_attr,
+        mode: "oci_bundle",
+        packages: pkgs_list,
+        file_path: bundle_rel + "/compose.yaml",
+        stack_nix: compose_yaml,
+        out_path: "",
+        bundle_dir: bundle_rel,
+        compose_yaml_path: bundle_rel + "/compose.yaml",
+        oci_paths: oci_paths,
+        elapsed_ms: elapsed,
+        note: "Bundle ready in " + bundle_rel + " (" + Conv.i64_to_str(len(oci_paths)) + "/" + Conv.i64_to_str(len(pkgs_list)) + " OCI images built)",
+    })
+}
