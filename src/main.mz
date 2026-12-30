@@ -26,7 +26,7 @@ fn print_help!() {
     Io.println!("  ingot remove <pkg...> [--dir D]              Remove packages from flake.nix (auto-snapshots)")
     Io.println!("  ingot compose <url> [--subdir S] [--oci] [--jdk J] [--build-flags F]  Compose & build any Git repo")
     Io.println!("  ingot oci <pkg> [--arch linux/amd64] [--jar glob]                     Wrap pkg/JAR/WAR as OCI image")
-    Io.println!("  ingot stack [name] [--native|--oci-bundle] [--pkgs a,b] [--arch A]    Fuse composed repos into one stack")
+    Io.println!("  ingot stack [name] [--native|--bundle|--oci-bundle] [--pkgs a,b]      Fuse composed repos into one stack")
     Io.println!("  ingot cache setup <url> [pubkey]             Wire S3/GCS/Artifactory substituter into flake.nix")
     Io.println!("  ingot cache push <dest> [target]             Sign & push Nix closure to S3/GCS/file binary cache")
     Io.println!("  ingot provenance <target> [--format cyclonedx|slsa|json]  Export SBOM / SLSA provenance & Artifactory audit")
@@ -363,7 +363,14 @@ fn main!() {
         if len(args) >= 3 && !Str.starts_with(args[2], "--") {
             sname = args[2]
         }
-        let mode = if has_flag(args, "--oci-bundle") { "oci_bundle" } else { "native" }
+        let want_bundle = has_flag(args, "--bundle")
+        let want_oci = has_flag(args, "--oci-bundle")
+        let want_native = has_flag(args, "--native") || (!want_bundle && !want_oci)
+        var modes: [str] = []
+        if want_native { modes = push(modes, "native") }
+        if want_bundle { modes = push(modes, "bundle") }
+        if want_oci { modes = push(modes, "oci_bundle") }
+
         let pkgs_csv = flag_val(args, "--pkgs", "")
         var explicit_pkgs: [str] = []
         if len(Str.trim(pkgs_csv)) > 0 {
@@ -374,45 +381,47 @@ fn main!() {
         }
         let arch = flag_val(args, "--arch", "")
         let dry_run = has_flag(args, "--dry-run")
-        match ComposeOps.build_stack!(dir, sname, mode, explicit_pkgs, arch, dry_run) {
-            Result.Ok(res) => {
-                // For --oci-bundle, also export a unified CycloneDX 1.5 SBOM into the bundle dir when possible
-                var sbom_file = ""
-                if res.mode == "oci_bundle" && !dry_run && len(res.bundle_dir) > 0 && len(res.packages) > 0 {
-                    match ComposeOps.generate_provenance!(dir, ".#" + res.packages[0]) {
-                        Result.Ok(rep) => {
-                            let sp = dir + "/" + res.bundle_dir + "/sbom.cdx.json"
-                            match Fs.write_file!(sp, Mcp.encode_cyclonedx_json(rep)) {
-                                Result.Ok(_) => { sbom_file = res.bundle_dir + "/sbom.cdx.json" },
-                                Result.Err(_) => {},
-                            }
-                        },
-                        Result.Err(_) => {},
+        for mode in modes {
+            match ComposeOps.build_stack!(dir, sname, mode, explicit_pkgs, arch, dry_run) {
+                Result.Ok(res) => {
+                    // For --oci-bundle, also export a unified CycloneDX 1.5 SBOM into the bundle dir when possible
+                    var sbom_file = ""
+                    if res.mode == "oci_bundle" && !dry_run && len(res.bundle_dir) > 0 && len(res.packages) > 0 {
+                        match ComposeOps.generate_provenance!(dir, ".#" + res.packages[0]) {
+                            Result.Ok(rep) => {
+                                let sp = dir + "/" + res.bundle_dir + "/sbom.cdx.json"
+                                match Fs.write_file!(sp, Mcp.encode_cyclonedx_json(rep)) {
+                                    Result.Ok(_) => { sbom_file = res.bundle_dir + "/sbom.cdx.json" },
+                                    Result.Err(_) => {},
+                                }
+                            },
+                            Result.Err(_) => {},
+                        }
                     }
-                }
-                Io.println!("ingot stack ${res.name} [${res.mode} — ${res.status}]:")
-                Io.println!("  packages: " + Str.join(res.packages, ", "))
-                Io.println!("  file:     ${res.file_path}")
-                if len(res.out_path) > 0 {
-                    Io.println!("  out:      ${res.out_path} (${res.elapsed_ms}ms)")
-                }
-                if len(res.bundle_dir) > 0 {
-                    Io.println!("  bundle:   ${res.bundle_dir} (${res.elapsed_ms}ms)")
-                }
-                if len(sbom_file) > 0 {
-                    Io.println!("  sbom:     ${sbom_file}")
-                }
-                if res.status == "dry_run" {
-                    Io.println!("")
-                    Io.println!(res.stack_nix)
-                } else if len(res.note) > 0 {
-                    Io.println!("  next:     ${res.note}")
-                }
-            },
-            Result.Err(e) => {
-                Io.eprintln!("error: " + e)
-                Os.exit!(1)
-            },
+                    Io.println!("ingot stack ${res.name} [${res.mode} — ${res.status}]:")
+                    Io.println!("  packages: " + Str.join(res.packages, ", "))
+                    Io.println!("  file:     ${res.file_path}")
+                    if len(res.out_path) > 0 {
+                        Io.println!("  out:      ${res.out_path} (${res.elapsed_ms}ms)")
+                    }
+                    if len(res.bundle_dir) > 0 && res.mode == "oci_bundle" {
+                        Io.println!("  bundle:   ${res.bundle_dir} (${res.elapsed_ms}ms)")
+                    }
+                    if len(sbom_file) > 0 {
+                        Io.println!("  sbom:     ${sbom_file}")
+                    }
+                    if res.status == "dry_run" {
+                        Io.println!("")
+                        Io.println!(res.stack_nix)
+                    } else if len(res.note) > 0 {
+                        Io.println!("  next:     ${res.note}")
+                    }
+                },
+                Result.Err(e) => {
+                    Io.eprintln!("error: " + e)
+                    Os.exit!(1)
+                },
+            }
         }
         return
     }

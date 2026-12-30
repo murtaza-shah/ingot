@@ -1370,7 +1370,13 @@ pub fn build_stack!(
         return Result.Err("No composed packages found in flake.nix. Compose at least one repo with `ingot compose <url>` first.")
     }
 
-    let mode = if mode_raw == "oci_bundle" || mode_raw == "oci-bundle" { "oci_bundle" } else { "native" }
+    let mode = if mode_raw == "oci_bundle" || mode_raw == "oci-bundle" {
+        "oci_bundle"
+    } else if mode_raw == "bundle" {
+        "bundle"
+    } else {
+        "native"
+    }
     let base_name = if len(Str.trim(raw_name)) > 0 {
         Comp.sanitize_pkg_name(raw_name)
     } else {
@@ -1439,7 +1445,103 @@ pub fn build_stack!(
         })
     }
 
-    // Mode 2: `--oci-bundle` (distroless OCI images + compose.yaml + README.txt)
+    // Mode 2: `--bundle` (single self-extracting zero-Nix, zero-Docker Linux executable)
+    if mode == "bundle" {
+        let bundle_attr = stack_attr + "-bundle"
+        let rel_bundle_nix = "nix/" + bundle_attr + ".nix"
+        let bundle_nix = Comp.generate_stack_bundle_nix(stack_attr, stack_attr)
+        let nix_sys = Comp.arch_to_nix_system(arch)
+        let build_target = if len(nix_sys) > 0 {
+            ".#packages." + nix_sys + "." + bundle_attr
+        } else {
+            ".#" + bundle_attr
+        }
+        if dry_run {
+            return Result.Ok(StackResult {
+                status: "dry_run",
+                name: bundle_attr,
+                mode: "bundle",
+                packages: pkgs_list,
+                file_path: rel_bundle_nix,
+                stack_nix: bundle_nix,
+                out_path: "",
+                bundle_dir: "",
+                compose_yaml_path: "",
+                oci_paths: [],
+                elapsed_ms: 0,
+                note: "dry-run preview (" + build_target + ")",
+            })
+        }
+
+        NixOps.snapshot_current!(project_dir, "before stack bundle " + bundle_attr)
+        let nix_dir = project_dir + "/nix"
+        if !Fs.is_dir!(nix_dir) {
+            let _ = Fs.mkdir_all!(nix_dir)?
+        }
+        // Ensure native stack derivation exists & is wired first
+        let _ = Fs.write_file!(project_dir + "/" + rel_nix, stack_nix)?
+        ensure_git_intent_to_add!(project_dir, rel_nix)
+        let _ = Fs.write_file!(project_dir + "/" + rel_bundle_nix, bundle_nix)?
+        ensure_git_intent_to_add!(project_dir, rel_bundle_nix)
+
+        var refs: [str] = []
+        for p in pkgs_list {
+            refs = push(refs, "self.packages.$" + "{pkgs.stdenv.hostPlatform.system}." + p)
+        }
+        let native_rhs = "pkgs.callPackage ./" + rel_nix + " { stackPkgs = [ " + Str.join(refs, " ") + " ]; }"
+        let bundle_rhs = "pkgs.callPackage ./" + rel_bundle_nix + " { stackPkg = self.packages.$" + "{pkgs.stdenv.hostPlatform.system}." + stack_attr + "; }"
+        var next_flake = Flake.upsert_composed_package_opts(cur, stack_attr, native_rhs, "", "", false, false)?
+        next_flake = Flake.upsert_composed_package_opts(next_flake, bundle_attr, bundle_rhs, "", "", false, false)?
+        let _ = Fs.write_file!(fpath, next_flake)?
+        ensure_git_intent_to_add!(project_dir, "flake.nix")
+
+        let bres = build_target_once!(project_dir, build_target)?
+        if bres.0 {
+            let dist_dir = project_dir + "/dist"
+            let _ = Fs.mkdir_all!(dist_dir)?
+            let src_bin = bres.1 + "/bin/" + stack_attr
+            let dst_rel = "dist/" + stack_attr
+            let dst_bin = project_dir + "/" + dst_rel
+            let _ = Os.cmd("cp", ["-f", src_bin, dst_bin]) |> Os.exec_with!
+            let _ = Os.cmd("chmod", ["755", dst_bin]) |> Os.exec_with!
+            return Result.Ok(StackResult {
+                status: "ok",
+                name: bundle_attr,
+                mode: "bundle",
+                packages: pkgs_list,
+                file_path: rel_bundle_nix,
+                stack_nix: bundle_nix,
+                out_path: dst_rel,
+                bundle_dir: "dist",
+                compose_yaml_path: "",
+                oci_paths: [],
+                elapsed_ms: bres.3,
+                note: "Self-extracting zero-Nix Linux binary ready at ./" + dst_rel + " (run `./" + dst_rel + " list` on any Linux box)",
+            })
+        }
+
+        if Str.contains(bres.2, "is not available on the requested hostPlatform") || Str.contains(bres.2, "platform mismatch") || Str.contains(bres.2, "is required to build") || Str.contains(bres.2, "cannot build") {
+            let hint_sys = if len(nix_sys) > 0 { nix_sys } else { "x86_64-linux" }
+            return Result.Ok(StackResult {
+                status: "generated_for_target_arch",
+                name: bundle_attr,
+                mode: "bundle",
+                packages: pkgs_list,
+                file_path: rel_bundle_nix,
+                stack_nix: bundle_nix,
+                out_path: "",
+                bundle_dir: "",
+                compose_yaml_path: "",
+                oci_paths: [],
+                elapsed_ms: bres.3,
+                note: "Wired " + rel_bundle_nix + " in flake.nix. Build on Linux (or Docker linux/arm64): `nix build .#packages." + hint_sys + "." + bundle_attr + "`",
+            })
+        }
+
+        return Result.Err("stack bundle build failed (" + build_target + "): " + tail_lines(bres.2, 12))
+    }
+
+    // Mode 3: `--oci-bundle` (distroless OCI images + compose.yaml + README.txt)
     let t0 = Time.now_ms!()
     let bundle_rel = "dist/" + stack_attr + "-oci-bundle"
     let bundle_dir = project_dir + "/" + bundle_rel

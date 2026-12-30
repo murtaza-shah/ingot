@@ -476,15 +476,20 @@ fn test_dynamic_composition_core!() {
     Test.assert_true!(Str.contains(spa_oci, "try_files"), "static web OCI configures SPA nginx root")
 
     // 14. Multi-repo stack synthesis (`ingot stack --native` & `--oci-bundle`)
-    let sample_flake_stack = "      packages = forAllSystems (pkgs: {\n        # ingot:composed:start\n        llama-cpp = inputs.llama-cpp.packages.$" + "{pkgs.stdenv.hostPlatform.system}.default;\n        whisper-cpp = pkgs.callPackage ./nix/whisper-cpp.nix { };\n        whisper-cpp-image = pkgs.callPackage ./nix/whisper-cpp-image.nix { };\n        ai-stack = pkgs.callPackage ./nix/ai-stack.nix { };\n        # ingot:composed:end\n      });\n"
+    let sample_flake_stack = "      packages = forAllSystems (pkgs: {\n        # ingot:composed:start\n        llama-cpp = inputs.llama-cpp.packages.$" + "{pkgs.stdenv.hostPlatform.system}.default;\n        whisper-cpp = pkgs.callPackage ./nix/whisper-cpp.nix { };\n        whisper-cpp-image = pkgs.callPackage ./nix/whisper-cpp-image.nix { };\n        ai-stack = pkgs.callPackage ./nix/ai-stack.nix { };\n        ai-stack-bundle = pkgs.callPackage ./nix/ai-stack-bundle.nix { };\n        # ingot:composed:end\n      });\n"
     let listed = Flake.list_composed_packages(sample_flake_stack)
-    Test.assert_eq!(len(listed), 2, "list_composed_packages skips *-image and *-stack")
+    Test.assert_eq!(len(listed), 2, "list_composed_packages skips *-image, *-stack, and *-bundle")
     Test.assert_eq!(listed[0], "llama-cpp", "lists llama-cpp")
     Test.assert_eq!(listed[1], "whisper-cpp", "lists whisper-cpp")
 
     let snix = Comp.generate_stack_native_nix("ai-stack", listed)
     Test.assert_true!(Str.contains(snix, "pkgs.writeShellApplication"), "native stack uses writeShellApplication")
     Test.assert_true!(Str.contains(snix, "runtimeInputs = [ pkgs.coreutils ] ++ stackPkgs;"), "native stack fuses stackPkgs")
+
+    let bnix = Comp.generate_stack_bundle_nix("ai-stack", "ai-stack")
+    Test.assert_true!(Str.contains(bnix, "pkgs.pkgsStatic.nix-user-chroot"), "bundle uses static musl nix-user-chroot")
+    Test.assert_true!(Str.contains(bnix, "pkgs.closureInfo"), "bundle packs full closure via closureInfo")
+    Test.assert_true!(Str.contains(bnix, "tail -n +__PAYLOAD_LINE__"), "bundle uses binary-safe tail extraction")
 
     let cyaml = Comp.generate_stack_compose_yaml("ai-stack", listed)
     Test.assert_true!(Str.contains(cyaml, "llama-cpp:"), "compose.yaml includes llama-cpp service")

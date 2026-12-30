@@ -456,7 +456,7 @@ pub fn list_composed_packages(nix_src: str) -> [str] {
         if eq <= 0 { continue }
         let name = Str.trim(Str.substr(line, 0, eq))
         if len(name) == 0 { continue }
-        if Str.ends_with(name, "-image") || Str.ends_with(name, "-stack") { continue }
+        if Str.ends_with(name, "-image") || Str.ends_with(name, "-stack") || Str.ends_with(name, "-bundle") { continue }
         out = push_unique(out, name)
     }
     return out
