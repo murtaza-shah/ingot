@@ -67,6 +67,13 @@ pub fn load_project_registries!(project_dir: str) -> Comp.RegistryConfig {
     }
 }
 
+pub fn load_project_services!(project_dir: str) -> [Comp.ServiceSpec] {
+    match Fs.read_file!(project_dir + "/ingot.toml") {
+        Result.Ok(txt) => return Comp.parse_ingot_toml_services(txt),
+        Result.Err(_) => return [],
+    }
+}
+
 // Generate an auditable Security & Compliance Provenance / SBOM report for a flake target.
 // Surfaces corporate Artifactory registry config, binary cache substituters, recipe source,
 // and every transitive /nix/store path + narHash + narSize in the realized closure.
@@ -1389,8 +1396,9 @@ pub fn build_stack_ext!(
     } else {
         pkgs_list = Flake.list_composed_packages(cur)
     }
-    if len(pkgs_list) == 0 {
-        return Result.Err("No composed packages found in flake.nix. Compose at least one repo with `ingot compose <url>` first.")
+    let services = load_project_services!(project_dir)
+    if len(pkgs_list) == 0 && len(services) == 0 {
+        return Result.Err("No composed packages found in flake.nix and no [services.*] in ingot.toml. Run `ingot compose <url>` or declare services in ingot.toml first.")
     }
 
     let mode = if mode_raw == "oci_bundle" || mode_raw == "oci-bundle" {
@@ -1412,7 +1420,7 @@ pub fn build_stack_ext!(
     }
     let stack_attr = if Str.ends_with(base_name, "-stack") { base_name } else { base_name + "-stack" }
     let rel_nix = "nix/" + stack_attr + ".nix"
-    let stack_nix = Comp.generate_stack_native_nix_ext(stack_attr, pkgs_list, entry_rel, extra_pkgs)
+    let stack_nix = Comp.generate_stack_services_nix(stack_attr, pkgs_list, entry_rel, extra_pkgs, services)
 
     if mode == "native" {
         if dry_run {
@@ -1452,6 +1460,11 @@ pub fn build_stack_ext!(
         if !bres.0 {
             return Result.Err("stack build failed (.#" + stack_attr + "): " + tail_lines(bres.2, 12))
         }
+        let run_hint = if len(services) > 0 {
+            "Run `nix run .#" + stack_attr + " -- up` (or `status` / `env` / `down`)"
+        } else {
+            "Run `nix run .#" + stack_attr + " -- list` or `nix run .#" + stack_attr + " -- run <cmd>`"
+        }
         return Result.Ok(StackResult {
             status: "ok",
             name: stack_attr,
@@ -1464,7 +1477,7 @@ pub fn build_stack_ext!(
             compose_yaml_path: "",
             oci_paths: [],
             elapsed_ms: bres.3,
-            note: "Run `nix run .#" + stack_attr + " -- list` or `nix run .#" + stack_attr + " -- run <cmd>`",
+            note: run_hint,
         })
     }
 
@@ -1568,7 +1581,7 @@ pub fn build_stack_ext!(
     let t0 = Time.now_ms!()
     let bundle_rel = "dist/" + stack_attr + "-oci-bundle"
     let bundle_dir = project_dir + "/" + bundle_rel
-    let compose_yaml = Comp.generate_stack_compose_yaml(stack_attr, pkgs_list)
+    let compose_yaml = Comp.generate_stack_compose_yaml_ext(stack_attr, pkgs_list, services)
     if dry_run {
         return Result.Ok(StackResult {
             status: "dry_run",

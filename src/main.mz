@@ -24,7 +24,7 @@ fn print_help!() {
     Io.println!("  ingot teach <query> <attr>                   Teach local SIMD brain a custom alias")
     Io.println!("  ingot add <pkg...> [--dir D]                 Add packages to flake.nix (auto-snapshots)")
     Io.println!("  ingot remove <pkg...> [--dir D]              Remove packages from flake.nix (auto-snapshots)")
-    Io.println!("  ingot compose <url> [--subdir S] [--oci] [--jdk J] [--build-flags F]  Compose & build any Git repo")
+    Io.println!("  ingot compose <url> [--subdir S] [--oci] [--tune native] [--jdk J] [--build-flags F]  Compose & build any Git repo")
     Io.println!("  ingot oci <pkg> [--arch linux/amd64] [--jar glob]                     Wrap pkg/JAR/WAR as OCI image")
     Io.println!("  ingot stack [name] [--entry F] [--with P] [--native|--bundle|--oci-bundle]  Fuse composed repos into one stack")
     Io.println!("  ingot cache setup <url> [pubkey]             Wire S3/GCS/Artifactory substituter into flake.nix")
@@ -252,7 +252,7 @@ fn main!() {
 
     if cmd == "compose" {
         if len(args) < 3 || Str.starts_with(args[2], "--") {
-            Io.eprintln!("usage: ingot compose <url> [--ref R] [--name N] [--subdir S] [--oci] [--submodules] [--lfs] [--jdk attr] [--mvn-flags F] [--gradle-task T] [--build-flags F] [--max-retries K] [--dry-run] [--dir D] [--json]")
+            Io.eprintln!("usage: ingot compose <url> [--ref R] [--name N] [--subdir S] [--oci] [--submodules] [--lfs] [--tune native|x86-64-v3|neoverse-v2] [--jdk attr] [--mvn-flags F] [--gradle-task T] [--build-flags F] [--max-retries K] [--dry-run] [--dir D] [--json]")
             Os.exit!(1)
         }
         let url = args[2]
@@ -267,6 +267,7 @@ fn main!() {
             gradle_task: flag_val(args, "--gradle-task", ""),
             build_flags: flag_val(args, "--build-flags", ""),
             lfs: has_flag(args, "--lfs"),
+            tune: flag_val(args, "--tune", ""),
         }
         let ret_s = flag_val(args, "--max-retries", "8")
         let retries = if Str.is_i64(ret_s) { Str.parse_i64(ret_s) } else { 8 }

@@ -1616,10 +1616,11 @@ pub struct ComposeOverrides {
     gradle_task: str,  // e.g. ":hub-docker:assemble"
     build_flags: str,  // polyglot escape hatch (cargoBuildFlags, subPackages, cmakeFlags, configureFlags, etc.)
     lfs: bool,
+    tune: str,         // optional hardware target: "native", "x86-64-v3", "x86-64-v4", "neoverse-v2", "apple-m3", etc.
 }
 
 pub fn empty_overrides() -> ComposeOverrides {
-    return ComposeOverrides { jdk: "", mvn_flags: "", gradle_task: "", build_flags: "", lfs: false }
+    return ComposeOverrides { jdk: "", mvn_flags: "", gradle_task: "", build_flags: "", lfs: false, tune: "" }
 }
 
 fn quote_flag_list(raw: str) -> str {
@@ -1706,6 +1707,41 @@ pub fn apply_overrides(rec: ComposeRecipe, ov: ComposeOverrides) -> ComposeRecip
             next.extra_lines = push(next.extra_lines, "gradleFlags = gradleFlags ++ " + quote_flag_list(bflags) + ";")
         }
         next.reasons = push(next.reasons, "override(build_flags) -> " + bflags)
+    }
+    let tune = Str.lower(Str.trim(ov.tune))
+    if len(tune) > 0 && tune != "generic" {
+        if next.strategy == "rust_cargo" {
+            let rcpu = if tune == "native" { "native" } else { tune }
+            next.extra_lines = replace_or_push_line(next.extra_lines, "RUSTFLAGS", "RUSTFLAGS = \"-C target-cpu=" + rcpu + " -C lto=thin\";")
+        } else if next.strategy == "go_module" {
+            if tune == "x86-64-v3" {
+                next.extra_lines = replace_or_push_line(next.extra_lines, "GOAMD64", "GOAMD64 = \"v3\";")
+            } else if tune == "x86-64-v4" {
+                next.extra_lines = replace_or_push_line(next.extra_lines, "GOAMD64", "GOAMD64 = \"v4\";")
+            } else if tune == "x86-64-v2" {
+                next.extra_lines = replace_or_push_line(next.extra_lines, "GOAMD64", "GOAMD64 = \"v2\";")
+            } else if Str.starts_with(tune, "neoverse") || Str.starts_with(tune, "apple-m") {
+                next.extra_lines = replace_or_push_line(next.extra_lines, "GOARM64", "GOARM64 = \"v8.2\";")
+            }
+        } else if next.strategy == "zig" {
+            let zcpu = if tune == "native" { "native" } else { tune }
+            next.extra_lines = replace_or_push_line(next.extra_lines, "zigBuildFlags", "zigBuildFlags = [ \"-Dcpu=" + zcpu + "\" \"-Doptimize=ReleaseFast\" ];")
+        } else if next.strategy == "cmake" || next.strategy == "make_c" || next.strategy == "meson" || next.strategy == "c_single" {
+            // Portable across aarch64 (Clang/GCC -mcpu) and x86_64 (-march)
+            let cflags_expr = if tune == "native" {
+                "\"-O3 -flto \" + (if pkgs.stdenv.hostPlatform.isAarch64 then \"-mcpu=native\" else \"-march=native\")"
+            } else if Str.starts_with(tune, "x86-64") || Str.starts_with(tune, "znver") || Str.starts_with(tune, "sapphire") || Str.starts_with(tune, "skylake") {
+                "\"-O3 -march=" + tune + " -flto\""
+            } else {
+                "\"-O3 -mcpu=" + tune + " -flto\""
+            }
+            next.extra_lines = replace_or_push_line(next.extra_lines, "NIX_CFLAGS_COMPILE", "NIX_CFLAGS_COMPILE = " + cflags_expr + ";")
+            next.extra_lines = replace_or_push_line(next.extra_lines, "NIX_LDFLAGS", "NIX_LDFLAGS = \"-flto\";")
+            if next.strategy == "make_c" {
+                next.extra_lines = replace_or_push_line(next.extra_lines, "OPTIMIZATION", "OPTIMIZATION = " + cflags_expr + ";")
+            }
+        }
+        next.reasons = push(next.reasons, "tune(" + tune + ")")
     }
     return next
 }
@@ -2029,4 +2065,740 @@ pub fn generate_stack_bundle_nix(stack_name: str, entry_bin: str) -> str {
         "  cat header.sh payload.tar.gz > $out/bin/" + clean + "\n" +
         "  chmod 755 $out/bin/" + clean + "\n" +
         "''\n"
+}
+
+// ============================================================================
+// Service Contracts (`ingot.toml` `[services.<name>]`) & Native UDS Supervisor
+// ============================================================================
+
+pub struct ServiceSpec {
+    name: str,
+    package: str,          // composed pkg name in flake.nix, or "pkgs.<attr>"
+    preset: str,           // "postgres" | "redis" | "caddy" | "nginx" | "custom"
+    transport: str,        // "unix" | "tcp"
+    port: i64,             // primary TCP port (or postgres socket port suffix)
+    expose: i64,           // optional secondary TCP port to expose alongside unix socket
+    command: str,          // explicit foreground start command
+    init: str,             // optional pre-start/bootstrap command
+    ready: str,            // optional readiness probe command
+    config: str,           // optional custom config file path (./Caddyfile, ./nginx.conf, etc.)
+    upstream: str,         // for caddy/nginx: target service name to reverse-proxy to
+    depends_on: [str],     // ordered startup dependencies
+    env: [str],            // extra "K=V" env vars for this service
+    exports: [str],        // extra "K=V" env vars exported to downstream dependents
+    tune: str,             // optional hardware tune hint ("native", "x86-64-v3", etc.)
+}
+
+fn empty_service(name: str) -> ServiceSpec {
+    return ServiceSpec {
+        name: name,
+        package: "",
+        preset: "",
+        transport: "",
+        port: 0,
+        expose: 0,
+        command: "",
+        init: "",
+        ready: "",
+        config: "",
+        upstream: "",
+        depends_on: [],
+        env: [],
+        exports: [],
+        tune: "",
+    }
+}
+
+fn ascii_upper_env(s: str) -> str {
+    let lo = "abcdefghijklmnopqrstuvwxyz"
+    let hi = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    var out = ""
+    var i = 0
+    while i < len(s) {
+        let ch = Str.substr(s, i, 1)
+        let idx = Str.find(lo, ch)
+        if idx >= 0 {
+            out = out + Str.substr(hi, idx, 1)
+        } else if ch == "-" || ch == "." || ch == "/" || ch == " " {
+            out = out + "_"
+        } else {
+            out = out + ch
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn parse_toml_str_list(raw: str) -> [str] {
+    var s = Str.trim(raw)
+    if Str.starts_with(s, "[") && Str.ends_with(s, "]") && len(s) >= 2 {
+        s = Str.substr(s, 1, len(s) - 2)
+    }
+    var out: [str] = []
+    for part in Str.split(s, ",") {
+        var t = Str.trim(part)
+        t = Str.replace(t, "\"", "")
+        t = Str.replace(t, "'", "")
+        t = Str.trim(t)
+        if len(t) > 0 {
+            out = push(out, t)
+        }
+    }
+    return out
+}
+
+fn strip_toml_scalar(raw: str) -> str {
+    var v = Str.trim(raw)
+    let h_idx = Str.find(v, " #")
+    if h_idx > 0 { v = Str.trim(Str.substr(v, 0, h_idx)) }
+    if (Str.starts_with(v, "\"") && Str.ends_with(v, "\"") && len(v) >= 2) ||
+       (Str.starts_with(v, "'") && Str.ends_with(v, "'") && len(v) >= 2) {
+        v = Str.substr(v, 1, len(v) - 2)
+    }
+    return Str.trim(v)
+}
+
+fn infer_service_preset(name: str, pkg: str, explicit_preset: str, cmd: str) -> str {
+    let ep = Str.lower(Str.trim(explicit_preset))
+    if ep == "none" || ep == "custom" { return "custom" }
+    if ep == "postgres" || ep == "postgresql" || ep == "pg" { return "postgres" }
+    if ep == "redis" || ep == "valkey" { return "redis" }
+    if ep == "caddy" { return "caddy" }
+    if ep == "nginx" { return "nginx" }
+    if len(Str.trim(cmd)) > 0 { return "custom" }
+    let probe = Str.lower(name + " " + pkg)
+    if Str.contains(probe, "postgres") { return "postgres" }
+    if Str.contains(probe, "redis") || Str.contains(probe, "valkey") { return "redis" }
+    if Str.contains(probe, "caddy") { return "caddy" }
+    if Str.contains(probe, "nginx") { return "nginx" }
+    return "custom"
+}
+
+fn finalize_service(raw: ServiceSpec) -> ServiceSpec {
+    var s = raw
+    if len(s.package) == 0 {
+        s.package = s.name
+    }
+    s.preset = infer_service_preset(s.name, s.package, s.preset, s.command)
+    if len(s.transport) == 0 {
+        if s.preset == "caddy" || s.preset == "nginx" {
+            s.transport = "tcp"
+        } else {
+            s.transport = "unix"
+        }
+    }
+    if s.port <= 0 {
+        if s.preset == "postgres" { s.port = 5432 }
+        if s.preset == "redis" { s.port = 6379 }
+        if s.preset == "caddy" || s.preset == "nginx" { s.port = 8080 }
+    }
+    return s
+}
+
+// Pure parser for `ingot.toml` `[services.<name>]` sections.
+pub fn parse_ingot_toml_services(toml: str) -> [ServiceSpec] {
+    var out: [ServiceSpec] = []
+    var active = false
+    var cur = empty_service("")
+    for raw in Str.lines(toml) {
+        let t = Str.trim(raw)
+        if len(t) == 0 || Str.starts_with(t, "#") { continue }
+        if Str.starts_with(t, "[") && Str.ends_with(t, "]") {
+            if active && len(cur.name) > 0 {
+                out = push(out, finalize_service(cur))
+            }
+            active = false
+            if Str.starts_with(t, "[services.") && len(t) > 11 {
+                let sname = sanitize_pkg_name(Str.substr(t, 10, len(t) - 11))
+                if len(sname) > 0 {
+                    cur = empty_service(sname)
+                    active = true
+                }
+            }
+            continue
+        }
+        if !active { continue }
+        let eq = Str.find(t, "=")
+        if eq <= 0 { continue }
+        let k = Str.lower(Str.trim(Str.substr(t, 0, eq)))
+        let raw_v = Str.trim(Str.substr(t, eq + 1, len(t) - eq - 1))
+        let v = strip_toml_scalar(raw_v)
+        if k == "package" || k == "pkg" { cur.package = v }
+        if k == "preset" || k == "kind" { cur.preset = v }
+        if k == "transport" { cur.transport = Str.lower(v) }
+        if k == "port" && Str.is_i64(v) { cur.port = Str.parse_i64(v) }
+        if k == "expose" && Str.is_i64(v) { cur.expose = Str.parse_i64(v) }
+        if k == "command" || k == "cmd" { cur.command = v }
+        if k == "init" { cur.init = v }
+        if k == "ready" || k == "healthcheck" { cur.ready = v }
+        if k == "config" || k == "caddyfile" { cur.config = v }
+        if k == "upstream" { cur.upstream = sanitize_pkg_name(v) }
+        if k == "tune" { cur.tune = Str.lower(v) }
+        if k == "depends_on" || k == "depends" { cur.depends_on = parse_toml_str_list(raw_v) }
+        if k == "env" { cur.env = parse_toml_str_list(raw_v) }
+        if k == "exports" { cur.exports = parse_toml_str_list(raw_v) }
+    }
+    if active && len(cur.name) > 0 {
+        out = push(out, finalize_service(cur))
+    }
+    return out
+}
+
+fn str_list_has(xs: [str], needle: str) -> bool {
+    for x in xs {
+        if x == needle { return true }
+    }
+    return false
+}
+
+fn service_list_has(svcs: [ServiceSpec], name: str) -> bool {
+    for s in svcs {
+        if s.name == name { return true }
+    }
+    return false
+}
+
+// Topological sort of services by `depends_on` (dependencies start first; cycle-safe).
+pub fn sort_services_topo(svcs: [ServiceSpec]) -> [ServiceSpec] {
+    var ordered: [ServiceSpec] = []
+    var placed: [str] = []
+    var pass = 0
+    while pass <= len(svcs) && len(ordered) < len(svcs) {
+        var progressed = false
+        for s in svcs {
+            if str_list_has(placed, s.name) { continue }
+            var deps_ok = true
+            for d in s.depends_on {
+                let dn = sanitize_pkg_name(d)
+                if service_list_has(svcs, dn) && !str_list_has(placed, dn) {
+                    deps_ok = false
+                }
+            }
+            if deps_ok {
+                ordered = push(ordered, s)
+                placed = push(placed, s.name)
+                progressed = true
+            }
+        }
+        if !progressed { break }
+        pass = pass + 1
+    }
+    // Append any cyclic remainders in declaration order
+    for s in svcs {
+        if !str_list_has(placed, s.name) {
+            ordered = push(ordered, s)
+            placed = push(placed, s.name)
+        }
+    }
+    return ordered
+}
+
+// Resolve nixpkgs runtime inputs needed by declared services (when a service points to
+// `pkgs.<attr>` or a preset package not already in `composed_pkgs`).
+pub fn resolve_service_nixpkgs(svcs: [ServiceSpec], composed_pkgs: [str]) -> [str] {
+    var extra: [str] = []
+    for s in svcs {
+        if Str.starts_with(s.package, "pkgs.") {
+            extra = push_unique(extra, s.package)
+        } else if !str_list_has(composed_pkgs, s.package) {
+            if s.preset == "postgres" {
+                let attr = if Str.starts_with(s.package, "postgresql") { "pkgs." + s.package } else { "pkgs.postgresql_18" }
+                extra = push_unique(extra, attr)
+            } else if s.preset == "redis" {
+                let attr = if s.package == "valkey" { "pkgs.valkey" } else { "pkgs.redis" }
+                extra = push_unique(extra, attr)
+            } else if s.preset == "caddy" {
+                extra = push_unique(extra, "pkgs.caddy")
+            } else if s.preset == "nginx" {
+                extra = push_unique(extra, "pkgs.nginx")
+            } else if len(s.package) > 0 {
+                extra = push_unique(extra, "pkgs." + s.package)
+            }
+        }
+    }
+    return extra
+}
+
+fn find_service_by_name(svcs: [ServiceSpec], name: str) -> ServiceSpec {
+    for s in svcs {
+        if s.name == name { return s }
+    }
+    return empty_service("")
+}
+
+fn service_env_exports_sh(svcs: [ServiceSpec]) -> str {
+    var out = ""
+    for s in svcs {
+        let up = ascii_upper_env(s.name)
+        if s.preset == "postgres" {
+            let p_str = Conv.i64_to_str(s.port)
+            if s.transport == "unix" {
+                out = out +
+                    "    export INGOT_" + up + "_SOCK=\"$INGOT_RUN/" + s.name + "/.s.PGSQL." + p_str + "\"\n" +
+                    "    export PGHOST=\"$INGOT_RUN/" + s.name + "\"\n" +
+                    "    export PGPORT=\"" + p_str + "\"\n" +
+                    "    export PGUSER=\"postgres\"\n" +
+                    "    export PGDATABASE=\"postgres\"\n" +
+                    "    export DATABASE_URL=\"postgresql://postgres@/postgres?host=$INGOT_RUN/" + s.name + "&port=" + p_str + "\"\n"
+            } else {
+                out = out +
+                    "    export PGHOST=\"127.0.0.1\"\n" +
+                    "    export PGPORT=\"" + p_str + "\"\n" +
+                    "    export PGUSER=\"postgres\"\n" +
+                    "    export PGDATABASE=\"postgres\"\n" +
+                    "    export DATABASE_URL=\"postgresql://postgres@127.0.0.1:" + p_str + "/postgres\"\n"
+            }
+        } else if s.preset == "redis" {
+            let p_str = Conv.i64_to_str(s.port)
+            if s.transport == "unix" {
+                out = out +
+                    "    export INGOT_" + up + "_SOCK=\"$INGOT_RUN/" + s.name + ".sock\"\n" +
+                    "    export REDIS_URL=\"unix://$INGOT_RUN/" + s.name + ".sock\"\n"
+            } else {
+                out = out +
+                    "    export REDIS_URL=\"redis://127.0.0.1:" + p_str + "\"\n"
+            }
+        } else if s.preset == "caddy" || s.preset == "nginx" {
+            let p_str = Conv.i64_to_str(s.port)
+            out = out +
+                "    export " + up + "_URL=\"http://127.0.0.1:" + p_str + "\"\n" +
+                "    export EDGE_URL=\"http://127.0.0.1:" + p_str + "\"\n"
+        } else {
+            if s.transport == "unix" {
+                out = out + "    export INGOT_" + up + "_SOCK=\"$INGOT_RUN/" + s.name + ".sock\"\n"
+            } else if s.port > 0 {
+                let p_str = Conv.i64_to_str(s.port)
+                out = out + "    export INGOT_" + up + "_PORT=\"" + p_str + "\"\n"
+                out = out + "    export " + up + "_URL=\"http://127.0.0.1:" + p_str + "\"\n"
+            }
+        }
+        for ex in s.exports {
+            let eq = Str.find(ex, "=")
+            if eq > 0 {
+                out = out + "    export " + ex + "\n"
+            }
+        }
+    }
+    return out
+}
+
+fn service_start_block_sh(s: ServiceSpec, all_svcs: [ServiceSpec]) -> str {
+    let n = s.name
+    let p_str = Conv.i64_to_str(s.port)
+    var env_prefix = ""
+    for e in s.env {
+        if Str.find(e, "=") > 0 {
+            env_prefix = env_prefix + "      export " + e + "\n"
+        }
+    }
+    var out = "      echo \"  -> starting " + n + " (" + s.preset + ", " + s.transport + ")...\"\n" +
+        "      mkdir -p \"$INGOT_STATE/" + n + "\" \"$INGOT_STATE/logs\"\n" +
+        "      INGOT_SVC_STATE=\"$INGOT_STATE/" + n + "\"\n" +
+        "      INGOT_SVC_LOG=\"$INGOT_STATE/logs/" + n + ".log\"\n"
+    if len(s.init) > 0 {
+        out = out + "      ( INGOT_STATE=\"$INGOT_SVC_STATE\" sh -c '" + Str.replace(s.init, "'", "'\\''") + "' ) >>\"$INGOT_SVC_LOG\" 2>&1\n"
+    }
+
+    if s.preset == "postgres" && len(s.command) == 0 {
+        let listen_h = if s.transport == "tcp" || s.expose > 0 { "127.0.0.1" } else { "" }
+        let tcp_port = if s.expose > 0 { Conv.i64_to_str(s.expose) } else { p_str }
+        let ready_cmd = if len(s.ready) > 0 {
+            s.ready
+        } else if s.transport == "unix" {
+            "pg_isready -h \"$INGOT_RUN/" + n + "\" -p " + tcp_port + " >/dev/null 2>&1"
+        } else {
+            "pg_isready -h 127.0.0.1 -p " + tcp_port + " >/dev/null 2>&1"
+        }
+        out = out +
+            "      mkdir -p \"$INGOT_RUN/" + n + "\"\n" +
+            "      rm -f \"$INGOT_RUN/" + n + "/.s.PGSQL." + tcp_port + "\" \"$INGOT_RUN/" + n + "/.s.PGSQL." + tcp_port + ".lock\"\n" +
+            "      if [ ! -f \"$INGOT_SVC_STATE/PG_VERSION\" ]; then\n" +
+            "        initdb -D \"$INGOT_SVC_STATE\" -U postgres --auth=trust --no-locale --encoding=UTF8 >>\"$INGOT_SVC_LOG\" 2>&1\n" +
+            "      fi\n" +
+            "      (\n" + env_prefix +
+            "        exec postgres -D \"$INGOT_SVC_STATE\" -k \"$INGOT_RUN/" + n + "\" -p " + tcp_port + " -h \"" + listen_h + "\"\n" +
+            "      ) >>\"$INGOT_SVC_LOG\" 2>&1 &\n" +
+            "      echo $! > \"$INGOT_RUN/" + n + ".pid\"\n" +
+            "      wait_ready \"" + n + "\" '" + ready_cmd + "' \"$INGOT_SVC_LOG\"\n"
+    } else if s.preset == "redis" && len(s.command) == 0 {
+        let sock_path = "$INGOT_RUN/" + n + ".sock"
+        let tcp_port = if s.transport == "tcp" { p_str } else if s.expose > 0 { Conv.i64_to_str(s.expose) } else { "0" }
+        let bin_name = if s.package == "valkey" || s.package == "pkgs.valkey" { "valkey-server" } else { "redis-server" }
+        let cli_name = if s.package == "valkey" || s.package == "pkgs.valkey" { "valkey-cli" } else { "redis-cli" }
+        let cfg_arg = if len(s.config) > 0 { "\"" + s.config + "\" " } else { "" }
+        let sock_args = if s.transport == "unix" { "--unixsocket \"" + sock_path + "\" --unixsocketperm 600 " } else { "" }
+        let ready_cmd = if len(s.ready) > 0 {
+            s.ready
+        } else if s.transport == "unix" {
+            cli_name + " -s \"" + sock_path + "\" ping >/dev/null 2>&1"
+        } else {
+            cli_name + " -h 127.0.0.1 -p " + tcp_port + " ping >/dev/null 2>&1"
+        }
+        out = out +
+            "      rm -f \"" + sock_path + "\"\n" +
+            "      (\n" + env_prefix +
+            "        exec " + bin_name + " " + cfg_arg + "--dir \"$INGOT_SVC_STATE\" " + sock_args + "--port " + tcp_port + " --save \"\" --appendonly no\n" +
+            "      ) >>\"$INGOT_SVC_LOG\" 2>&1 &\n" +
+            "      echo $! > \"$INGOT_RUN/" + n + ".pid\"\n" +
+            "      wait_ready \"" + n + "\" '" + ready_cmd + "' \"$INGOT_SVC_LOG\"\n"
+    } else if s.preset == "caddy" && len(s.command) == 0 {
+        let up_svc = find_service_by_name(all_svcs, s.upstream)
+        var proxy_target = "127.0.0.1:3000"
+        if len(up_svc.name) > 0 {
+            if up_svc.transport == "unix" {
+                proxy_target = "unix/$INGOT_RUN/" + up_svc.name + ".sock"
+            } else if up_svc.port > 0 {
+                proxy_target = "127.0.0.1:" + Conv.i64_to_str(up_svc.port)
+            }
+        }
+        let admin_sock = "$INGOT_RUN/" + n + "-admin.sock"
+        let ready_cmd = if len(s.ready) > 0 { s.ready } else { "[ -S \"" + admin_sock + "\" ]" }
+        out = out +
+            "      mkdir -p \"$INGOT_SVC_STATE/data\" \"$INGOT_SVC_STATE/config\"\n" +
+            "      rm -f \"" + admin_sock + "\"\n"
+        if len(s.config) > 0 {
+            out = out + "      CADDY_CFG=\"" + s.config + "\"\n"
+        } else {
+            out = out +
+                "      CADDY_CFG=\"$INGOT_RUN/" + n + ".Caddyfile\"\n" +
+                "      cat > \"$CADDY_CFG\" <<INGOT_CADDY_EOF\n" +
+                "{\n" +
+                "  admin unix/" + admin_sock + "\n" +
+                "  auto_https off\n" +
+                "}\n" +
+                ":" + p_str + " {\n" +
+                "  reverse_proxy " + proxy_target + "\n" +
+                "}\n" +
+                "INGOT_CADDY_EOF\n"
+        }
+        out = out +
+            "      (\n" + env_prefix +
+            "        export XDG_DATA_HOME=\"$INGOT_SVC_STATE/data\"\n" +
+            "        export XDG_CONFIG_HOME=\"$INGOT_SVC_STATE/config\"\n" +
+            "        exec caddy run --config \"$CADDY_CFG\" --adapter caddyfile\n" +
+            "      ) >>\"$INGOT_SVC_LOG\" 2>&1 &\n" +
+            "      echo $! > \"$INGOT_RUN/" + n + ".pid\"\n" +
+            "      wait_ready \"" + n + "\" '" + ready_cmd + "' \"$INGOT_SVC_LOG\"\n"
+    } else if s.preset == "nginx" && len(s.command) == 0 {
+        let up_svc = find_service_by_name(all_svcs, s.upstream)
+        var proxy_pass = "http://127.0.0.1:3000"
+        if len(up_svc.name) > 0 {
+            if up_svc.transport == "unix" {
+                proxy_pass = "http://unix:$INGOT_RUN/" + up_svc.name + ".sock:"
+            } else if up_svc.port > 0 {
+                proxy_pass = "http://127.0.0.1:" + Conv.i64_to_str(up_svc.port)
+            }
+        }
+        let ready_cmd = if len(s.ready) > 0 {
+            s.ready
+        } else {
+            "bash -c 'exec 3<>/dev/tcp/127.0.0.1/" + p_str + "' 2>/dev/null"
+        }
+        out = out +
+            "      mkdir -p \"$INGOT_SVC_STATE/temp\" \"$INGOT_SVC_STATE/logs\"\n"
+        if len(s.config) > 0 {
+            out = out + "      NGINX_CFG=\"" + s.config + "\"\n"
+        } else {
+            out = out +
+                "      NGINX_CFG=\"$INGOT_RUN/" + n + ".nginx.conf\"\n" +
+                "      cat > \"$NGINX_CFG\" <<INGOT_NGINX_EOF\n" +
+                "daemon off;\n" +
+                "worker_processes auto;\n" +
+                "pid $INGOT_RUN/" + n + ".pid;\n" +
+                "error_log /dev/stderr notice;\n" +
+                "events { worker_connections 1024; }\n" +
+                "http {\n" +
+                "  access_log /dev/stdout;\n" +
+                "  client_body_temp_path $INGOT_SVC_STATE/temp/body;\n" +
+                "  proxy_temp_path $INGOT_SVC_STATE/temp/proxy;\n" +
+                "  fastcgi_temp_path $INGOT_SVC_STATE/temp/fastcgi;\n" +
+                "  uwsgi_temp_path $INGOT_SVC_STATE/temp/uwsgi;\n" +
+                "  scgi_temp_path $INGOT_SVC_STATE/temp/scgi;\n" +
+                "  server {\n" +
+                "    listen 127.0.0.1:" + p_str + ";\n" +
+                "    location / {\n" +
+                "      proxy_pass " + proxy_pass + ";\n" +
+                "      proxy_set_header Host \\$host;\n" +
+                "    }\n" +
+                "  }\n" +
+                "}\n" +
+                "INGOT_NGINX_EOF\n"
+        }
+        out = out +
+            "      (\n" + env_prefix +
+            "        exec nginx -c \"$NGINX_CFG\" -p \"$INGOT_SVC_STATE\"\n" +
+            "      ) >>\"$INGOT_SVC_LOG\" 2>&1 &\n" +
+            "      echo $! > \"$INGOT_RUN/" + n + ".pid\"\n" +
+            "      wait_ready \"" + n + "\" '" + ready_cmd + "' \"$INGOT_SVC_LOG\"\n"
+    } else {
+        let cmd_str = if len(s.command) > 0 { s.command } else { s.package }
+        let sock_path = "$INGOT_RUN/" + n + ".sock"
+        out = out +
+            "      rm -f \"" + sock_path + "\"\n" +
+            "      (\n" + env_prefix +
+            "        export INGOT_STATE=\"$INGOT_SVC_STATE\"\n" +
+            "        export INGOT_SOCK=\"" + sock_path + "\"\n" +
+            "        exec sh -c '" + Str.replace(cmd_str, "'", "'\\''") + "'\n" +
+            "      ) >>\"$INGOT_SVC_LOG\" 2>&1 &\n" +
+            "      echo $! > \"$INGOT_RUN/" + n + ".pid\"\n"
+        if len(s.ready) > 0 {
+            out = out + "      wait_ready \"" + n + "\" '" + Str.replace(s.ready, "'", "'\\''") + "' \"$INGOT_SVC_LOG\"\n"
+        } else if s.transport == "unix" {
+            out = out + "      wait_ready \"" + n + "\" '[ -S \"" + sock_path + "\" ]' \"$INGOT_SVC_LOG\"\n"
+        } else if s.port > 0 {
+            out = out + "      wait_ready \"" + n + "\" 'bash -c \"exec 3<>/dev/tcp/127.0.0.1/" + p_str + "\" 2>/dev/null' \"$INGOT_SVC_LOG\"\n"
+        }
+    }
+    return out
+}
+
+// Generate a bare-metal native stack launcher with Unix-socket service supervision (`up|down|status|logs|env`).
+// Falls back to stateless `generate_stack_native_nix_ext` when `services` is empty.
+pub fn generate_stack_services_nix(
+    stack_name: str,
+    pkg_names: [str],
+    raw_entry: str,
+    extra_pkgs: [str],
+    services: [ServiceSpec]
+) -> str {
+    if len(services) == 0 {
+        return generate_stack_native_nix_ext(stack_name, pkg_names, raw_entry, extra_pkgs)
+    }
+    let ordered = sort_services_topo(services)
+    let clean = sanitize_pkg_name(stack_name)
+    let joined = Str.join(pkg_names, ", ")
+
+    var rt_pkgs: [str] = ["pkgs.coreutils", "pkgs.bash"]
+    for ep in extra_pkgs {
+        let t = Str.trim(ep)
+        if len(t) == 0 { continue }
+        let ref_expr = if Str.starts_with(t, "pkgs.") { t } else { "pkgs." + t }
+        rt_pkgs = push_unique(rt_pkgs, ref_expr)
+    }
+    for sp in resolve_service_nixpkgs(ordered, pkg_names) {
+        rt_pkgs = push_unique(rt_pkgs, sp)
+    }
+    let rt_list = "[ " + Str.join(rt_pkgs, " ") + " ] ++ stackPkgs"
+    let cacert_snippet =
+        "    if [ -z \"''$" + "{SSL_CERT_FILE:-}\" ] && [ ! -f /etc/ssl/certs/ca-certificates.crt ] && [ ! -f /etc/pki/tls/certs/ca-bundle.crt ]; then\n" +
+        "      export SSL_CERT_FILE=\"$" + "{pkgs.cacert}/etc/ssl/certs/ca-bundle.crt\"\n" +
+        "    fi\n"
+
+    let exports_sh = service_env_exports_sh(ordered)
+    var up_blocks = ""
+    var status_blocks = ""
+    var list_lines = ""
+    var svc_names: [str] = []
+    for s in ordered {
+        svc_names = push(svc_names, s.name)
+        up_blocks = up_blocks + service_start_block_sh(s, ordered)
+        let ep_desc = if s.preset == "postgres" && s.transport == "unix" {
+            "unix:$INGOT_RUN/" + s.name + "/.s.PGSQL." + Conv.i64_to_str(s.port)
+        } else if s.transport == "unix" {
+            "unix:$INGOT_RUN/" + s.name + ".sock"
+        } else {
+            "tcp:127.0.0.1:" + Conv.i64_to_str(s.port)
+        }
+        status_blocks = status_blocks +
+            "        if [ -f \"$INGOT_RUN/" + s.name + ".pid\" ] && kill -0 \"$(cat \"$INGOT_RUN/" + s.name + ".pid\")\" 2>/dev/null; then\n" +
+            "          echo \"  [up]   " + s.name + " (pid $(cat \"$INGOT_RUN/" + s.name + ".pid\")) -> " + ep_desc + "\"\n" +
+            "        else\n" +
+            "          echo \"  [down] " + s.name + " -> " + ep_desc + "\"\n" +
+            "        fi\n"
+        list_lines = list_lines + "        echo \"  - " + s.name + " [" + s.preset + ", " + s.transport + "]\"\n"
+    }
+
+    // Reverse order for clean shutdown
+    var down_blocks = ""
+    var ri = len(ordered) - 1
+    while ri >= 0 {
+        let s = ordered[ri]
+        let sig = if s.preset == "nginx" { "QUIT" } else { "TERM" }
+        down_blocks = down_blocks +
+            "        stop_service \"" + s.name + "\" \"" + sig + "\"\n"
+        ri = ri - 1
+    }
+
+    var env_print = "        printf 'export PATH=\"%s\"\\n' \"$PATH\"\n" +
+        "        printf 'export INGOT_RUN=\"%s\"\\n' \"$INGOT_RUN\"\n" +
+        "        printf 'export INGOT_STATE=\"%s\"\\n' \"$INGOT_STATE\"\n"
+    for s in ordered {
+        let up = ascii_upper_env(s.name)
+        if s.preset == "postgres" {
+            env_print = env_print +
+                "        printf 'export PGHOST=\"%s\"\\n' \"$PGHOST\"\n" +
+                "        printf 'export PGPORT=\"%s\"\\n' \"$PGPORT\"\n" +
+                "        printf 'export PGUSER=\"%s\"\\n' \"$PGUSER\"\n" +
+                "        printf 'export PGDATABASE=\"%s\"\\n' \"$PGDATABASE\"\n" +
+                "        printf 'export DATABASE_URL=\"%s\"\\n' \"$DATABASE_URL\"\n"
+            if s.transport == "unix" {
+                env_print = env_print + "        printf 'export INGOT_" + up + "_SOCK=\"%s\"\\n' \"$INGOT_" + up + "_SOCK\"\n"
+            }
+        } else if s.preset == "redis" {
+            env_print = env_print + "        printf 'export REDIS_URL=\"%s\"\\n' \"$REDIS_URL\"\n"
+            if s.transport == "unix" {
+                env_print = env_print + "        printf 'export INGOT_" + up + "_SOCK=\"%s\"\\n' \"$INGOT_" + up + "_SOCK\"\n"
+            }
+        } else if s.preset == "caddy" || s.preset == "nginx" {
+            env_print = env_print + "        printf 'export EDGE_URL=\"%s\"\\n' \"$EDGE_URL\"\n"
+        } else if s.transport == "unix" {
+            env_print = env_print + "        printf 'export INGOT_" + up + "_SOCK=\"%s\"\\n' \"$INGOT_" + up + "_SOCK\"\n"
+        }
+    }
+
+    return "# Generated by ingot stack (--native, service-aware)\n" +
+        "# Services: " + Str.join(svc_names, ", ") + "\n" +
+        "# Fused packages: " + joined + "\n" +
+        "{ pkgs, lib, stackPkgs ? [], ... }:\n\n" +
+        "pkgs.writeShellApplication {\n" +
+        "  name = \"" + clean + "\";\n" +
+        "  runtimeInputs = " + rt_list + ";\n" +
+        "  excludeShellChecks = [ \"SC2016\" \"SC2034\" ];\n" +
+        "  text = ''\n" +
+        "    set -euo pipefail\n" +
+        cacert_snippet +
+        "    read -r STACK_HASH _ < <(printf '%s' \"$PWD/" + clean + "\" | cksum)\n" +
+        "    export INGOT_RUN=\"''$" + "{INGOT_STACK_DIR:-/tmp/ingot/$STACK_HASH}\"\n" +
+        "    export INGOT_STATE=\"''$" + "{INGOT_STATE_DIR:-$PWD/.ingot/state}\"\n" +
+        "    mkdir -p \"$INGOT_RUN\" \"$INGOT_STATE/logs\" \"$PWD/.ingot\"\n" +
+        "    ln -sfn \"$INGOT_RUN\" \"$PWD/.ingot/run\"\n" +
+        exports_sh +
+        "    wait_ready() {\n" +
+        "      local svc=\"$1\"; local probe=\"$2\"; local logf=\"$3\"; local i=0\n" +
+        "      while [ \"$i\" -lt 60 ]; do\n" +
+        "        if eval \"$probe\"; then return 0; fi\n" +
+        "        sleep 0.1\n" +
+        "        i=$((i + 1))\n" +
+        "      done\n" +
+        "      echo \"error: service $svc failed readiness check; last logs:\" >&2\n" +
+        "      tail -n 20 \"$logf\" >&2 || true\n" +
+        "      return 1\n" +
+        "    }\n" +
+        "    stop_service() {\n" +
+        "      local svc=\"$1\"; local sig=\"$2\"; local pf=\"$INGOT_RUN/$svc.pid\"\n" +
+        "      if [ -f \"$pf\" ]; then\n" +
+        "        local pid; pid=$(cat \"$pf\")\n" +
+        "        if kill -0 \"$pid\" 2>/dev/null; then\n" +
+        "          kill -\"$sig\" \"$pid\" 2>/dev/null || true\n" +
+        "          local w=0\n" +
+        "          while kill -0 \"$pid\" 2>/dev/null && [ \"$w\" -lt 40 ]; do sleep 0.1; w=$((w + 1)); done\n" +
+        "          kill -0 \"$pid\" 2>/dev/null && kill -KILL \"$pid\" 2>/dev/null || true\n" +
+        "        fi\n" +
+        "        rm -f \"$pf\"\n" +
+        "      fi\n" +
+        "      rm -f \"$INGOT_RUN/$svc.sock\" \"$INGOT_RUN/$svc-admin.sock\"\n" +
+        "    }\n" +
+        "    cmd=\"''$" + "{1:-help}\"\n" +
+        "    shift || true\n" +
+        "    case \"$cmd\" in\n" +
+        "      up)\n" +
+        "        echo \"" + clean + " starting native services (sockets: $INGOT_RUN)...\"\n" +
+        up_blocks +
+        "        echo \"" + clean + " ready! Run 'eval \\\"\\$(nix run .#" + clean + " -- env)\\\"' or 'nix run .#" + clean + " -- status'.\"\n" +
+        "        ;;\n" +
+        "      down)\n" +
+        "        echo \"" + clean + " stopping native services...\"\n" +
+        down_blocks +
+        "        echo \"" + clean + " stopped.\"\n" +
+        "        ;;\n" +
+        "      status)\n" +
+        "        echo \"" + clean + " status (sockets: $INGOT_RUN):\"\n" +
+        status_blocks +
+        "        ;;\n" +
+        "      logs)\n" +
+        "        if [ $# -ge 1 ]; then\n" +
+        "          tail -n 100 -f \"$INGOT_STATE/logs/$1.log\"\n" +
+        "        else\n" +
+        "          tail -n 40 \"$INGOT_STATE/logs\"/*.log 2>/dev/null || echo \"No logs yet.\"\n" +
+        "        fi\n" +
+        "        ;;\n" +
+        "      list)\n" +
+        "        echo \"" + clean + " services:\"\n" +
+        list_lines +
+        "        ;;\n" +
+        "      env)\n" +
+        env_print +
+        "        ;;\n" +
+        "      run)\n" +
+        "        if [ $# -eq 0 ]; then\n" +
+        "          echo \"usage: " + clean + " run <binary> [args...]\" >&2\n" +
+        "          exit 1\n" +
+        "        fi\n" +
+        "        exec \"$@\"\n" +
+        "        ;;\n" +
+        "      exec)\n" +
+        "        if [ $# -eq 0 ]; then\n" +
+        "          echo \"usage: " + clean + " exec '<shell pipeline>'\" >&2\n" +
+        "          exit 1\n" +
+        "        fi\n" +
+        "        exec sh -c \"$*\"\n" +
+        "        ;;\n" +
+        "      *)\n" +
+        "        echo \"" + clean + " — zero-VM native service stack (composed by ingot)\"\n" +
+        "        echo \"Services: " + Str.join(svc_names, ", ") + "\"\n" +
+        "        echo \"\"\n" +
+        "        echo \"Usage:\"\n" +
+        "        echo \"  " + clean + " up                    Start all services natively over Unix sockets\"\n" +
+        "        echo \"  " + clean + " down                  Gracefully stop all services\"\n" +
+        "        echo \"  " + clean + " status                Show running services & socket endpoints\"\n" +
+        "        echo \"  " + clean + " logs [service]        Tail service logs\"\n" +
+        "        echo \"  " + clean + " env                   Print hermetic PATH & service URL exports\"\n" +
+        "        echo \"  " + clean + " list                  List configured services\"\n" +
+        "        echo \"  " + clean + " run <bin> [args...]   Run any fused binary with service env wired\"\n" +
+        "        echo \"  " + clean + " exec '<pipeline>'     Run shell command with service env wired\"\n" +
+        "        ;;\n" +
+        "    esac\n" +
+        "  '';\n" +
+        "}\n"
+}
+
+// Service-aware compose.yaml generator for `--oci-bundle` (preserves depends_on, ports, & shared /run/ingot UDS volume).
+pub fn generate_stack_compose_yaml_ext(stack_name: str, pkg_names: [str], services: [ServiceSpec]) -> str {
+    if len(services) == 0 {
+        return generate_stack_compose_yaml(stack_name, pkg_names)
+    }
+    let clean = sanitize_pkg_name(stack_name)
+    let ordered = sort_services_topo(services)
+    var out = "# Generated by ingot stack (--oci-bundle, service-aware)\n" +
+        "name: " + clean + "\n\n" +
+        "services:\n"
+    var uses_uds = false
+    for s in ordered {
+        if s.transport == "unix" { uses_uds = true }
+        let cp = sanitize_pkg_name(s.name)
+        let img = if Str.starts_with(s.package, "pkgs.") {
+            sanitize_pkg_name(Str.substr(s.package, 5, len(s.package) - 5))
+        } else {
+            sanitize_pkg_name(s.package)
+        }
+        out = out +
+            "  " + cp + ":\n" +
+            "    image: " + img + ":latest\n" +
+            "    restart: unless-stopped\n"
+        if len(s.depends_on) > 0 {
+            out = out + "    depends_on:\n"
+            for d in s.depends_on {
+                out = out + "      - " + sanitize_pkg_name(d) + "\n"
+            }
+        }
+        if (s.transport == "tcp" && s.port > 0) || s.expose > 0 {
+            let p_str = if s.expose > 0 { Conv.i64_to_str(s.expose) } else { Conv.i64_to_str(s.port) }
+            out = out +
+                "    ports:\n" +
+                "      - \"" + p_str + ":" + p_str + "\"\n"
+        }
+        if s.transport == "unix" || len(s.depends_on) > 0 {
+            out = out +
+                "    volumes:\n" +
+                "      - ingot-run:/run/ingot\n"
+        }
+        out = out +
+            "    networks:\n" +
+            "      - " + clean + "-net\n\n"
+    }
+    if uses_uds {
+        out = out + "volumes:\n  ingot-run:\n    driver: local\n\n"
+    }
+    out = out + "networks:\n  " + clean + "-net:\n    driver: bridge\n"
+    return out
 }

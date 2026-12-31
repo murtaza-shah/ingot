@@ -639,6 +639,7 @@ pub fn handle_rpc_line!(default_dir: str, line: str) -> str {
                 gradle_task: if Json.has(args, "gradle_task") { Json.as_str(Json.get(args, "gradle_task")) } else { "" },
                 build_flags: if Json.has(args, "build_flags") { Json.as_str(Json.get(args, "build_flags")) } else { "" },
                 lfs: if Json.has(args, "lfs") { Json.as_bool(Json.get(args, "lfs")) } else { false },
+                tune: if Json.has(args, "tune") { Json.as_str(Json.get(args, "tune")) } else { "" },
             }
             let retries = if Json.has(args, "max_retries") { Json.as_i64(Json.get(args, "max_retries")) } else { 8 }
             let dry = if Json.has(args, "dry_run") { Json.as_bool(Json.get(args, "dry_run")) } else { false }

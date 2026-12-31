@@ -429,14 +429,16 @@ fn test_dynamic_composition_core!() {
     Test.assert_eq!(Comp.detect_jdk_from_gradle("sourceCompatibility = JavaVersion.VERSION_1_8", ""), 8, "detects Gradle VERSION_1_8 -> 8")
     Test.assert_eq!(Comp.detect_jdk_from_dotfiles("", "java=17.0.12-tem\n", ""), 17, "detects JDK from .sdkmanrc")
 
-    let ov_grad = Comp.apply_overrides(sb_rec, Comp.ComposeOverrides { jdk: "jdk17", mvn_flags: "", gradle_task: ":hub-docker:assemble", build_flags: "--info", lfs: true })
+    let ov_grad = Comp.apply_overrides(sb_rec, Comp.ComposeOverrides { jdk: "jdk17", mvn_flags: "", gradle_task: ":hub-docker:assemble", build_flags: "--info", lfs: true, tune: "" })
     let ov_grad_nix = Comp.render_derivation_nix(ov_grad)
     Test.assert_true!(Str.contains(ov_grad_nix, "gradleBuildTask = \":hub-docker:assemble\";"), "applies --gradle-task override")
     Test.assert_true!(Str.contains(ov_grad_nix, "fetchLFS = true;"), "applies --lfs -> fetchLFS = true")
 
     let rec_rs = Comp.detect_recipe(r1, "5555", "sha256-RS=", ["Cargo.toml", "Cargo.lock"], [], [])
-    let ov_rust = Comp.apply_overrides(rec_rs, Comp.ComposeOverrides { jdk: "", mvn_flags: "", gradle_task: "", build_flags: "--bin api --features pg", lfs: false })
-    Test.assert_true!(Str.contains(Comp.render_derivation_nix(ov_rust), "cargoBuildFlags = [ \"--bin\" \"api\" \"--features\" \"pg\" ];"), "applies polyglot --build-flags to Rust")
+    let ov_rust = Comp.apply_overrides(rec_rs, Comp.ComposeOverrides { jdk: "", mvn_flags: "", gradle_task: "", build_flags: "--bin api --features pg", lfs: false, tune: "native" })
+    let ov_rust_nix = Comp.render_derivation_nix(ov_rust)
+    Test.assert_true!(Str.contains(ov_rust_nix, "cargoBuildFlags = [ \"--bin\" \"api\" \"--features\" \"pg\" ];"), "applies polyglot --build-flags to Rust")
+    Test.assert_true!(Str.contains(ov_rust_nix, "RUSTFLAGS = \"-C target-cpu=native -C lto=thin\";"), "applies --tune native to Rust")
 
     Test.assert_eq!(Flake.find_input_by_url(wired_gl, r_gl.flake_url), "billing-src", "find_input_by_url deduplicates existing monorepo inputs")
     let filtered_go_regs = Comp.filter_registries_for_derivation(regs, go_with_reg)
@@ -501,4 +503,108 @@ fn test_dynamic_composition_core!() {
     Test.assert_true!(Str.contains(cyaml, "llama-cpp:"), "compose.yaml includes llama-cpp service")
     Test.assert_true!(Str.contains(cyaml, "whisper-cpp:"), "compose.yaml includes whisper-cpp service")
     Test.assert_true!(Str.contains(cyaml, "ai-stack-net:"), "compose.yaml wires shared bridge network")
+}
+
+fn test_services_uds_presets_and_tune!() {
+    // 1. Parse [services.*] alongside [registries] in ingot.toml
+    let sample_toml =
+        "[registries]\n" +
+        "goproxy = \"https://artifactory.corp/go\"\n\n" +
+        "[services.edge]\n" +
+        "package = \"pkgs.caddy\"\n" +
+        "port = 8443\n" +
+        "upstream = \"api\"\n" +
+        "depends_on = [\"api\"]\n\n" +
+        "[services.api]\n" +
+        "package = \"my-api\"\n" +
+        "command = \"my-api serve --sock $INGOT_SOCK\"\n" +
+        "transport = \"unix\"\n" +
+        "depends_on = [\"postgres\", \"redis\"]\n\n" +
+        "[services.postgres]\n" +
+        "package = \"pkgs.postgresql_18\"\n" +
+        "transport = \"unix\"\n" +
+        "tune = \"native\"\n\n" +
+        "[services.redis]\n" +
+        "package = \"pkgs.redis\"\n" +
+        "transport = \"unix\"\n\n" +
+        "[services.proxy]\n" +
+        "package = \"pkgs.nginx\"\n" +
+        "port = 8081\n" +
+        "upstream = \"api\"\n" +
+        "depends_on = [\"api\"]\n"
+
+    let regs = Comp.parse_ingot_toml_registries(sample_toml)
+    Test.assert_eq!(regs.goproxy, "https://artifactory.corp/go", "registries still parse alongside [services.*]")
+
+    let svcs = Comp.parse_ingot_toml_services(sample_toml)
+    Test.assert_eq!(len(svcs), 5, "parses all 5 [services.*] blocks")
+    Test.assert_eq!(svcs[0].preset, "caddy", "infers caddy preset from pkgs.caddy")
+    Test.assert_eq!(svcs[0].transport, "tcp", "caddy defaults to tcp transport")
+    Test.assert_eq!(svcs[0].port, 8443, "preserves custom caddy port")
+    Test.assert_eq!(svcs[1].preset, "custom", "custom command uses custom preset")
+    Test.assert_eq!(svcs[2].preset, "postgres", "infers postgres preset")
+    Test.assert_eq!(svcs[2].port, 5432, "postgres defaults to port 5432")
+    Test.assert_eq!(svcs[3].preset, "redis", "infers redis preset")
+    Test.assert_eq!(svcs[4].preset, "nginx", "infers nginx preset")
+
+    // 2. Topological ordering (postgres & redis before api; api before edge & proxy)
+    let ordered = Comp.sort_services_topo(svcs)
+    Test.assert_eq!(len(ordered), 5, "topo sort keeps all 5 services")
+    var idx_pg = -1
+    var idx_rd = -1
+    var idx_api = -1
+    var idx_edge = -1
+    var idx_ng = -1
+    var i = 0
+    while i < len(ordered) {
+        if ordered[i].name == "postgres" { idx_pg = i }
+        if ordered[i].name == "redis" { idx_rd = i }
+        if ordered[i].name == "api" { idx_api = i }
+        if ordered[i].name == "edge" { idx_edge = i }
+        if ordered[i].name == "proxy" { idx_ng = i }
+        i = i + 1
+    }
+    Test.assert_true!(idx_pg < idx_api && idx_rd < idx_api, "postgres and redis start before api")
+    Test.assert_true!(idx_api < idx_edge && idx_api < idx_ng, "api starts before caddy edge and nginx proxy")
+
+    // 3. Service-aware native stack Nix generation (Unix sockets + short /tmp/ingot path + presets)
+    let svc_nix = Comp.generate_stack_services_nix("app-stack", ["my-api"], "", [], svcs)
+    Test.assert_true!(Str.contains(svc_nix, "/tmp/ingot/$STACK_HASH"), "uses short /tmp/ingot/<hash> dir to avoid macOS 104-byte SUN_LEN")
+    Test.assert_true!(Str.contains(svc_nix, "ln -sfn \"$INGOT_RUN\" \"$PWD/.ingot/run\""), "symlinks .ingot/run -> /tmp/ingot/<hash>")
+    Test.assert_true!(Str.contains(svc_nix, "pkgs.postgresql_18"), "resolves pkgs.postgresql_18 runtimeInput")
+    Test.assert_true!(Str.contains(svc_nix, "pkgs.redis"), "resolves pkgs.redis runtimeInput")
+    Test.assert_true!(Str.contains(svc_nix, "pkgs.caddy"), "resolves pkgs.caddy runtimeInput")
+    Test.assert_true!(Str.contains(svc_nix, "pkgs.nginx"), "resolves pkgs.nginx runtimeInput")
+    Test.assert_true!(Str.contains(svc_nix, "initdb -D"), "postgres preset includes first-boot initdb")
+    Test.assert_true!(Str.contains(svc_nix, "pg_isready"), "postgres preset includes pg_isready probe")
+    Test.assert_true!(Str.contains(svc_nix, "--unixsocket \"$INGOT_RUN/redis.sock\""), "redis preset binds Unix socket")
+    Test.assert_true!(Str.contains(svc_nix, "admin unix/$INGOT_RUN/edge-admin.sock"), "caddy preset puts admin API on Unix socket")
+    Test.assert_true!(Str.contains(svc_nix, "reverse_proxy unix/$INGOT_RUN/api.sock"), "caddy preset reverse-proxies to api Unix socket")
+    Test.assert_true!(Str.contains(svc_nix, "proxy_pass http://unix:$INGOT_RUN/api.sock:;"), "nginx preset reverse-proxies to api Unix socket")
+    Test.assert_true!(Str.contains(svc_nix, "stop_service \"proxy\" \"QUIT\""), "nginx stops cleanly with SIGQUIT")
+    Test.assert_true!(Str.contains(svc_nix, "DATABASE_URL"), "exports DATABASE_URL")
+    Test.assert_true!(Str.contains(svc_nix, "REDIS_URL"), "exports REDIS_URL")
+
+    // 4. Service-aware compose.yaml for --oci-bundle
+    let sc_yaml = Comp.generate_stack_compose_yaml_ext("app-stack", ["my-api"], svcs)
+    Test.assert_true!(Str.contains(sc_yaml, "ingot-run:/run/ingot"), "OCI compose.yaml mounts shared /run/ingot UDS volume")
+    Test.assert_true!(Str.contains(sc_yaml, "depends_on:"), "OCI compose.yaml preserves depends_on")
+    Test.assert_true!(Str.contains(sc_yaml, "\"8443:8443\""), "OCI compose.yaml exposes caddy TCP port")
+
+    // 5. --tune native & x86-64-v3 on C/Make compose recipes
+    match Comp.parse_repo_url("https://github.com/redis/redis", "", "") {
+        Result.Ok(r_c) => {
+            let rec_c = Comp.detect_recipe(r_c, "9999", "sha256-RD=", ["Makefile", "src/server.c"], [], [])
+            let tuned_native = Comp.apply_overrides(rec_c, Comp.ComposeOverrides { jdk: "", mvn_flags: "", gradle_task: "", build_flags: "", lfs: false, tune: "native" })
+            let tuned_native_nix = Comp.render_derivation_nix(tuned_native)
+            Test.assert_true!(Str.contains(tuned_native_nix, "-mcpu=native"), "C --tune native emits aarch64 -mcpu=native")
+            Test.assert_true!(Str.contains(tuned_native_nix, "-march=native"), "C --tune native emits x86_64 -march=native")
+            Test.assert_true!(Str.contains(tuned_native_nix, "NIX_LDFLAGS = \"-flto\";"), "C --tune native enables LTO")
+            Test.assert_true!(Str.contains(tuned_native_nix, "OPTIMIZATION ="), "Make --tune native sets OPTIMIZATION for Makefile builds like Redis")
+
+            let tuned_v3 = Comp.apply_overrides(rec_c, Comp.ComposeOverrides { jdk: "", mvn_flags: "", gradle_task: "", build_flags: "", lfs: false, tune: "x86-64-v3" })
+            Test.assert_true!(Str.contains(Comp.render_derivation_nix(tuned_v3), "-march=x86-64-v3"), "C --tune x86-64-v3 emits -march=x86-64-v3")
+        },
+        Result.Err(e) => Test.assert_true!(false, "parse_repo_url failed: " + e),
+    }
 }
