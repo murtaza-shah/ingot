@@ -2802,3 +2802,232 @@ pub fn generate_stack_compose_yaml_ext(stack_name: str, pkg_names: [str], servic
     out = out + "networks:\n  " + clean + "-net:\n    driver: bridge\n"
     return out
 }
+
+// ============================================================================
+// GitHub Release Binary Composition (`ingot compose --from-release`)
+// ============================================================================
+
+pub struct ReleaseRef {
+    owner: str,
+    repo: str,
+    tag: str,
+    direct_asset_url: str,
+    name: str,
+}
+
+pub struct ReleaseAsset {
+    system: str,       // "aarch64-darwin" | "x86_64-darwin" | "aarch64-linux" | "x86_64-linux"
+    name: str,         // asset filename
+    url: str,          // download URL
+    hash: str,         // Nix SRI sha256-...
+    is_archive: bool,  // true for .tar.gz / .tgz / .tar.xz / .zip
+    is_musl: bool,     // true for static musl Linux binary
+}
+
+pub fn parse_release_url(raw_url: str, fallback_ref: str, name_override: str) -> Result<ReleaseRef, str> {
+    var u = Str.trim(raw_url)
+    if len(u) == 0 {
+        return Result.Err("empty release URL")
+    }
+    if Str.ends_with(u, "/") {
+        u = Str.substr(u, 0, len(u) - 1)
+    }
+    // 1. Direct download URL: https://github.com/owner/repo/releases/download/<tag>/<asset>
+    let dl_marker = "/releases/download/"
+    let dl_idx = Str.find(u, dl_marker)
+    if dl_idx > 0 {
+        let base_part = Str.substr(u, 0, dl_idx)
+        let rest = Str.substr(u, dl_idx + len(dl_marker), len(u) - dl_idx - len(dl_marker))
+        let slash = Str.find(rest, "/")
+        let tag = if slash > 0 { Str.substr(rest, 0, slash) } else { fallback_ref }
+        let rref = parse_repo_url(base_part, tag, name_override)?
+        let nm = if len(Str.trim(name_override)) > 0 { sanitize_pkg_name(name_override) } else { rref.pkg_name }
+        return Result.Ok(ReleaseRef {
+            owner: rref.owner,
+            repo: rref.repo,
+            tag: tag,
+            direct_asset_url: u,
+            name: nm,
+        })
+    }
+    // 2. Release tag URL: https://github.com/owner/repo/releases/tag/<tag>
+    let tag_marker = "/releases/tag/"
+    let tag_idx = Str.find(u, tag_marker)
+    if tag_idx > 0 {
+        let base_part = Str.substr(u, 0, tag_idx)
+        let tag = Str.substr(u, tag_idx + len(tag_marker), len(u) - tag_idx - len(tag_marker))
+        let rref = parse_repo_url(base_part, tag, name_override)?
+        let nm = if len(Str.trim(name_override)) > 0 { sanitize_pkg_name(name_override) } else { rref.pkg_name }
+        return Result.Ok(ReleaseRef {
+            owner: rref.owner,
+            repo: rref.repo,
+            tag: tag,
+            direct_asset_url: "",
+            name: nm,
+        })
+    }
+    // 3. Standard repo URL (or github:owner/repo)
+    let rref = parse_repo_url(u, fallback_ref, name_override)?
+    let nm = if len(Str.trim(name_override)) > 0 { sanitize_pkg_name(name_override) } else { rref.pkg_name }
+    return Result.Ok(ReleaseRef {
+        owner: rref.owner,
+        repo: rref.repo,
+        tag: Str.trim(fallback_ref),
+        direct_asset_url: "",
+        name: nm,
+    })
+}
+
+pub fn is_release_archive(filename: str) -> bool {
+    let f = Str.lower(filename)
+    return Str.ends_with(f, ".tar.gz") || Str.ends_with(f, ".tgz") || Str.ends_with(f, ".tar.xz") || Str.ends_with(f, ".tar.bz2") || Str.ends_with(f, ".zip")
+}
+
+pub fn classify_release_asset_system(filename: str) -> str {
+    let f = Str.lower(Str.trim(filename))
+    if len(f) == 0 { return "" }
+    // Skip debug symbols, checksums, signatures, installers, docs, Windows, source tarballs
+    if Str.ends_with(f, ".debug") || Str.ends_with(f, ".sha256") || Str.ends_with(f, ".sha512") ||
+       Str.ends_with(f, ".sig") || Str.ends_with(f, ".asc") || Str.ends_with(f, ".sbom") ||
+       Str.ends_with(f, ".json") || Str.ends_with(f, ".txt") || Str.ends_with(f, ".md") ||
+       Str.ends_with(f, ".deb") || Str.ends_with(f, ".rpm") || Str.ends_with(f, ".apk") ||
+       Str.ends_with(f, ".dmg") || Str.ends_with(f, ".pkg") || Str.ends_with(f, ".msi") ||
+       Str.ends_with(f, ".exe") || Str.ends_with(f, ".appimage") ||
+       Str.contains(f, "windows") || Str.contains(f, "win32") || Str.contains(f, "win64") ||
+       Str.contains(f, "freebsd") || Str.contains(f, "netbsd") || Str.contains(f, "openbsd") ||
+       Str.contains(f, "docs.") || Str.contains(f, "-docs") || Str.contains(f, "checksum") ||
+       Str.contains(f, "source") {
+        return ""
+    }
+    let is_darwin = Str.contains(f, "darwin") || Str.contains(f, "macos") || Str.contains(f, "apple") || Str.contains(f, "osx")
+    let is_linux = Str.contains(f, "linux")
+    if !is_darwin && !is_linux { return "" }
+
+    let is_arm64 = Str.contains(f, "aarch64") || Str.contains(f, "arm64")
+    let is_x64 = Str.contains(f, "x86_64") || Str.contains(f, "amd64") || Str.contains(f, "x64")
+    if !is_arm64 && !is_x64 { return "" }
+
+    if is_darwin {
+        return if is_arm64 { "aarch64-darwin" } else { "x86_64-darwin" }
+    }
+    return if is_arm64 { "aarch64-linux" } else { "x86_64-linux" }
+}
+
+fn score_release_asset(filename: str) -> i64 {
+    let f = Str.lower(filename)
+    var score = 10
+    if Str.contains(f, "musl") { score = score + 20 }
+    if Str.ends_with(f, ".tar.gz") || Str.ends_with(f, ".tgz") { score = score + 5 }
+    if !is_release_archive(f) { score = score + 8 }
+    if Str.ends_with(f, ".zip") { score = score + 2 }
+    if Str.contains(f, "static") { score = score + 10 }
+    return score
+}
+
+// Select the single best release asset per Nix system from (name, download_url) pairs.
+pub fn select_release_assets(raw_assets: [(str, str)]) -> [ReleaseAsset] {
+    let targets = ["aarch64-darwin", "x86_64-darwin", "aarch64-linux", "x86_64-linux"]
+    var out: [ReleaseAsset] = []
+    for sys in targets {
+        var best_score = -1
+        var best_name = ""
+        var best_url = ""
+        for pair in raw_assets {
+            let nm = pair.0
+            let dl = pair.1
+            if classify_release_asset_system(nm) != sys { continue }
+            let sc = score_release_asset(nm)
+            if sc > best_score {
+                best_score = sc
+                best_name = nm
+                best_url = dl
+            }
+        }
+        if best_score >= 0 {
+            let f = Str.lower(best_name)
+            out = push(out, ReleaseAsset {
+                system: sys,
+                name: best_name,
+                url: best_url,
+                hash: "",
+                is_archive: is_release_archive(best_name),
+                is_musl: Str.contains(f, "musl") || Str.contains(f, "static"),
+            })
+        }
+    }
+    return out
+}
+
+// Render a clean multi-system Nix derivation wrapping SHA-256-pinned GitHub Release binaries.
+pub fn render_release_derivation_nix(pkg_name: str, version: str, bin_name: str, assets: [ReleaseAsset]) -> str {
+    let clean = sanitize_pkg_name(pkg_name)
+    let bname = if len(Str.trim(bin_name)) > 0 { sanitize_pkg_name(bin_name) } else { clean }
+    let ver = if len(Str.trim(version)) > 0 { Str.replace(Str.trim(version), "\"", "") } else { "0.1.0" }
+    var needs_zip = false
+    var needs_patchelf = false
+    var src_entries = ""
+    for a in assets {
+        let low = Str.lower(a.name)
+        if Str.ends_with(low, ".zip") { needs_zip = true }
+        if Str.ends_with(a.system, "-linux") && !a.is_musl { needs_patchelf = true }
+        let arch_b = if a.is_archive { "true" } else { "false" }
+        src_entries = src_entries +
+            "    \"" + a.system + "\" = {\n" +
+            "      url = \"" + a.url + "\";\n" +
+            "      hash = \"" + a.hash + "\";\n" +
+            "      isArchive = " + arch_b + ";\n" +
+            "    };\n"
+    }
+    var nbi = ""
+    if needs_zip || needs_patchelf {
+        var deps: [str] = []
+        if needs_zip { deps = push(deps, "pkgs.unzip") }
+        let patchelf_part = if needs_patchelf { " ++ lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.autoPatchelfHook ]" } else { "" }
+        nbi = "  nativeBuildInputs = [ " + Str.join(deps, " ") + " ]" + patchelf_part + ";\n"
+    }
+    return "# Generated by ingot compose --from-release\n" +
+        "{ pkgs, lib, ... }:\n\n" +
+        "let\n" +
+        "  version = \"" + ver + "\";\n" +
+        "  sources = {\n" +
+        src_entries +
+        "  };\n" +
+        "  srcInfo = sources.$" + "{pkgs.stdenv.hostPlatform.system} or (throw \"Unsupported system for " + clean + ": $" + "{pkgs.stdenv.hostPlatform.system}\");\n" +
+        "in\n" +
+        "pkgs.stdenvNoCC.mkDerivation {\n" +
+        "  pname = \"" + clean + "\";\n" +
+        "  inherit version;\n" +
+        "  src = pkgs.fetchurl {\n" +
+        "    inherit (srcInfo) url hash;\n" +
+        "  };\n" +
+        nbi +
+        "  dontUnpack = !srcInfo.isArchive;\n" +
+        "  sourceRoot = \".\";\n" +
+        "  installPhase = if srcInfo.isArchive then ''\n" +
+        "    runHook preInstall\n" +
+        "    mkdir -p $out/bin\n" +
+        "    found=0\n" +
+        "    for f in $(find . -maxdepth 3 -type f -perm -111 2>/dev/null); do\n" +
+        "      cp \"$f\" \"$out/bin/$(basename \"$f\")\"\n" +
+        "      chmod +x \"$out/bin/$(basename \"$f\")\"\n" +
+        "      found=1\n" +
+        "    done\n" +
+        "    if [ \"$found\" = \"0\" ]; then\n" +
+        "      for f in $(find . -maxdepth 3 -type f 2>/dev/null); do\n" +
+        "        case \"$(basename \"$f\")\" in\n" +
+        "          *.md|*.txt|*.json|LICENSE*|README*) continue ;;\n" +
+        "        esac\n" +
+        "        cp \"$f\" \"$out/bin/$(basename \"$f\")\"\n" +
+        "        chmod +x \"$out/bin/$(basename \"$f\")\"\n" +
+        "      done\n" +
+        "    fi\n" +
+        "    runHook postInstall\n" +
+        "  '' else ''\n" +
+        "    runHook preInstall\n" +
+        "    mkdir -p $out/bin\n" +
+        "    cp $src $out/bin/" + bname + "\n" +
+        "    chmod +x $out/bin/" + bname + "\n" +
+        "    runHook postInstall\n" +
+        "  '';\n" +
+        "}\n"
+}

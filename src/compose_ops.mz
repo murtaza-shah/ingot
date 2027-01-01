@@ -1638,3 +1638,210 @@ pub fn build_stack_ext!(
         note: "Bundle ready in " + bundle_rel + " (" + Conv.i64_to_str(len(oci_paths)) + "/" + Conv.i64_to_str(len(pkgs_list)) + " OCI images built)",
     })
 }
+
+fn current_nix_system!() -> str {
+    match Os.cmd("nix", ["eval", "--raw", "--impure", "--expr", "builtins.currentSystem"]) |> Os.exec_with! {
+        Result.Ok(o) => {
+            let s = Str.trim(o.stdout)
+            if o.status == 0 && len(s) > 0 { return s }
+            return "aarch64-darwin"
+        },
+        Result.Err(_) => return "aarch64-darwin",
+    }
+}
+
+fn prefetch_url_sri!(url: str) -> Result<str, str> {
+    let out = Os.cmd("nix", ["store", "prefetch-file", "--json", url]) |> Os.exec_with!?
+    if out.status != 0 {
+        return Result.Err("nix store prefetch-file failed for " + url + ": " + tail_lines(out.stderr, 6))
+    }
+    match Json.parse(out.stdout) {
+        Result.Ok(v) => {
+            let h = Json.as_str(Json.get(v, "hash"))
+            if len(h) > 0 { return Result.Ok(h) }
+            return Result.Err("missing hash in nix store prefetch-file output for " + url)
+        },
+        Result.Err(e) => return Result.Err("invalid JSON from nix store prefetch-file: " + e),
+    }
+}
+
+// Compose a multi-system Nix derivation directly from GitHub Release binaries (`--from-release`).
+pub fn compose_from_release!(
+    project_dir: str,
+    raw_url: str,
+    ref_in: str,
+    name_in: str,
+    want_oci: bool,
+    dry_run: bool,
+    verbose: bool
+) -> Result<ComposeResult, str> {
+    let rref = Comp.parse_release_url(raw_url, ref_in, name_in)?
+    var steps: [ComposeStep] = []
+    var version = if len(rref.tag) > 0 { rref.tag } else { "latest" }
+    var selected: [Comp.ReleaseAsset] = []
+
+    if len(rref.direct_asset_url) > 0 {
+        let host_sys = current_nix_system!()
+        let segs = Str.split(rref.direct_asset_url, "/")
+        let fname = if len(segs) > 0 { segs[len(segs) - 1] } else { rref.name }
+        let det_sys = Comp.classify_release_asset_system(fname)
+        let target_sys = if len(det_sys) > 0 { det_sys } else { host_sys }
+        let f_lo = Str.lower(fname)
+        selected = push(selected, Comp.ReleaseAsset {
+            system: target_sys,
+            name: fname,
+            url: rref.direct_asset_url,
+            hash: "",
+            is_archive: Comp.is_release_archive(fname),
+            is_musl: Str.contains(f_lo, "musl") || Str.contains(f_lo, "static"),
+        })
+    } else {
+        let api_url = if len(rref.tag) > 0 {
+            "https://api.github.com/repos/" + rref.owner + "/" + rref.repo + "/releases/tags/" + rref.tag
+        } else {
+            "https://api.github.com/repos/" + rref.owner + "/" + rref.repo + "/releases/latest"
+        }
+        if verbose { Io.println!("· [release] querying " + api_url + " ...") }
+        let t0 = Time.now_ms!()
+        let cres = Os.cmd("curl", ["-fsSL", "-H", "Accept: application/vnd.github+json", "-H", "User-Agent: ingot", api_url]) |> Os.exec_with!?
+        let dt = Time.now_ms!() - t0
+        if cres.status != 0 {
+            return Result.Err("GitHub Releases API request failed (" + api_url + "): " + tail_lines(cres.stderr, 5))
+        }
+        let jv = Json.parse(cres.stdout)?
+        let tag_s = Json.as_str(Json.get(jv, "tag_name"))
+        if len(tag_s) > 0 { version = tag_s }
+        let assets_v = Json.get(jv, "assets")
+        var raw_pairs: [(str, str)] = []
+        if Json.kind(assets_v) == "array" {
+            for item in Json.array_items(assets_v) {
+                let aname = Json.as_str(Json.get(item, "name"))
+                let adl = Json.as_str(Json.get(item, "browser_download_url"))
+                if len(aname) > 0 && len(adl) > 0 {
+                    raw_pairs = push(raw_pairs, (aname, adl))
+                }
+            }
+        }
+        selected = Comp.select_release_assets(raw_pairs)
+        if len(selected) == 0 {
+            return Result.Err("No supported macOS/Linux binary assets found in release " + version + " of " + rref.owner + "/" + rref.repo)
+        }
+        steps = push(steps, ComposeStep { stage: "release", ok: true, ms: dt, detail: version + " (" + Conv.i64_to_str(len(selected)) + " platform assets)" })
+        if verbose { Io.println!("✓ [release] " + rref.owner + "/" + rref.repo + " @ " + version + " (" + Conv.i64_to_str(len(selected)) + " platforms, " + Conv.i64_to_str(dt) + "ms)") }
+    }
+
+    // Prefetch SRI hashes for every selected platform asset
+    var pinned: [Comp.ReleaseAsset] = []
+    for a in selected {
+        let pt0 = Time.now_ms!()
+        if verbose { Io.println!("· [prefetch] " + a.system + " -> " + a.name + " ...") }
+        let h = prefetch_url_sri!(a.url)?
+        let pdt = Time.now_ms!() - pt0
+        if verbose { Io.println!("✓ [prefetch] " + a.system + " " + h + " (" + Conv.i64_to_str(pdt) + "ms)") }
+        pinned = push(pinned, Comp.ReleaseAsset {
+            system: a.system,
+            name: a.name,
+            url: a.url,
+            hash: h,
+            is_archive: a.is_archive,
+            is_musl: a.is_musl,
+        })
+    }
+
+    let drv_nix = Comp.render_release_derivation_nix(rref.name, version, rref.name, pinned)
+    let rel_drv = "nix/" + rref.name + ".nix"
+    let empty_diag = Doc.diagnose_error("")
+
+    if dry_run {
+        return Result.Ok(ComposeResult {
+            status: "dry_run",
+            name: rref.name,
+            subdir: "",
+            strategy: "github_release",
+            builder_label: "GitHub Release binary (" + version + ")",
+            flake_url: raw_url,
+            rev: version,
+            derivation_path: rel_drv,
+            derivation_nix: drv_nix,
+            out_path: "",
+            oci_image_path: "",
+            attempts: 0,
+            heals: [],
+            steps: steps,
+            last_diagnosis: empty_diag,
+            stderr_tail: "",
+        })
+    }
+
+    // Ensure flake.nix exists and snapshot before mutating
+    let fpath = project_dir + "/flake.nix"
+    if !Fs.exists!(fpath) {
+        let _ = NixOps.init_flake!(project_dir, false)?
+    }
+    NixOps.snapshot_current!(project_dir, "before compose --from-release " + rref.name)
+    let nix_dir = project_dir + "/nix"
+    if !Fs.is_dir!(nix_dir) {
+        let _ = Fs.mkdir_all!(nix_dir)?
+    }
+    let _ = Fs.write_file!(project_dir + "/" + rel_drv, drv_nix)?
+    ensure_git_intent_to_add!(project_dir, rel_drv)
+
+    let cur_flake = Fs.read_file!(fpath)?
+    let rhs = "pkgs.callPackage ./" + rel_drv + " { }"
+    let next_flake = Flake.upsert_composed_package_opts(cur_flake, rref.name, rhs, "", "", false, false)?
+    let _ = Fs.write_file!(fpath, next_flake)?
+    ensure_git_intent_to_add!(project_dir, "flake.nix")
+    if verbose { Io.println!("✓ [synthesize] wired " + rel_drv + " in flake.nix") }
+
+    if verbose { Io.println!("· [build] building .#" + rref.name + " ...") }
+    let bres = build_target_once!(project_dir, ".#" + rref.name)?
+    if !bres.0 {
+        let diag = Doc.diagnose_error(bres.2)
+        return Result.Ok(ComposeResult {
+            status: "needs_manual_fix",
+            name: rref.name,
+            subdir: "",
+            strategy: "github_release",
+            builder_label: "GitHub Release binary (" + version + ")",
+            flake_url: raw_url,
+            rev: version,
+            derivation_path: rel_drv,
+            derivation_nix: drv_nix,
+            out_path: "",
+            oci_image_path: "",
+            attempts: 1,
+            heals: [],
+            steps: steps,
+            last_diagnosis: diag,
+            stderr_tail: tail_lines(bres.2, 16),
+        })
+    }
+    if verbose { Io.println!("✓ [build] " + bres.1 + " (" + Conv.i64_to_str(bres.3) + "ms)") }
+
+    var oci_out = ""
+    if want_oci {
+        match build_oci_image!(project_dir, rref.name, version, bres.1) {
+            Result.Ok(op) => { oci_out = op.0 },
+            Result.Err(_) => {},
+        }
+    }
+
+    return Result.Ok(ComposeResult {
+        status: "ok",
+        name: rref.name,
+        subdir: "",
+        strategy: "github_release",
+        builder_label: "GitHub Release binary (" + version + ")",
+        flake_url: raw_url,
+        rev: version,
+        derivation_path: rel_drv,
+        derivation_nix: drv_nix,
+        out_path: bres.1,
+        oci_image_path: oci_out,
+        attempts: 1,
+        heals: [],
+        steps: steps,
+        last_diagnosis: empty_diag,
+        stderr_tail: "",
+    })
+}

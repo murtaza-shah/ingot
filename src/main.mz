@@ -24,7 +24,7 @@ fn print_help!() {
     Io.println!("  ingot teach <query> <attr>                   Teach local SIMD brain a custom alias")
     Io.println!("  ingot add <pkg...> [--dir D]                 Add packages to flake.nix (auto-snapshots)")
     Io.println!("  ingot remove <pkg...> [--dir D]              Remove packages from flake.nix (auto-snapshots)")
-    Io.println!("  ingot compose <url> [--subdir S] [--oci] [--tune native] [--jdk J] [--build-flags F]  Compose & build any Git repo")
+    Io.println!("  ingot compose <url> [--from-release] [--tune native] [--oci] [--subdir S]    Compose & build any Git repo or Release")
     Io.println!("  ingot oci <pkg> [--arch linux/amd64] [--jar glob]                     Wrap pkg/JAR/WAR as OCI image")
     Io.println!("  ingot stack [name] [--entry F] [--with P] [--native|--bundle|--oci-bundle]  Fuse composed repos into one stack")
     Io.println!("  ingot cache setup <url> [pubkey]             Wire S3/GCS/Artifactory substituter into flake.nix")
@@ -251,11 +251,18 @@ fn main!() {
     }
 
     if cmd == "compose" {
-        if len(args) < 3 || Str.starts_with(args[2], "--") {
-            Io.eprintln!("usage: ingot compose <url> [--ref R] [--name N] [--subdir S] [--oci] [--submodules] [--lfs] [--tune native|x86-64-v3|neoverse-v2] [--jdk attr] [--mvn-flags F] [--gradle-task T] [--build-flags F] [--max-retries K] [--dry-run] [--dir D] [--json]")
+        let from_rel_flag = has_flag(args, "--from-release")
+        let from_rel_val = flag_val(args, "--from-release", "")
+        var url = ""
+        if len(args) >= 3 && !Str.starts_with(args[2], "--") {
+            url = args[2]
+        } else if len(from_rel_val) > 0 && !Str.starts_with(from_rel_val, "--") {
+            url = from_rel_val
+        }
+        if len(url) == 0 {
+            Io.eprintln!("usage: ingot compose <url> [--from-release [url]] [--ref R] [--name N] [--subdir S] [--oci] [--submodules] [--lfs] [--tune native|x86-64-v3|neoverse-v2] [--jdk attr] [--mvn-flags F] [--gradle-task T] [--build-flags F] [--max-retries K] [--dry-run] [--dir D] [--json]")
             Os.exit!(1)
         }
-        let url = args[2]
         let ref_s = flag_val(args, "--ref", "")
         let nm_s = flag_val(args, "--name", "")
         let sub_s = flag_val(args, "--subdir", "")
@@ -272,7 +279,12 @@ fn main!() {
         let ret_s = flag_val(args, "--max-retries", "8")
         let retries = if Str.is_i64(ret_s) { Str.parse_i64(ret_s) } else { 8 }
         let dry_run = has_flag(args, "--dry-run")
-        match ComposeOps.compose_repo_opts!(dir, url, ref_s, nm_s, sub_s, want_oci, want_submods, ov, retries, dry_run, !want_json) {
+        let comp_res = if from_rel_flag {
+            ComposeOps.compose_from_release!(dir, url, ref_s, nm_s, want_oci, dry_run, !want_json)
+        } else {
+            ComposeOps.compose_repo_opts!(dir, url, ref_s, nm_s, sub_s, want_oci, want_submods, ov, retries, dry_run, !want_json)
+        }
+        match comp_res {
             Result.Ok(res) => {
                 if want_json {
                     Io.println!(Mcp.encode_compose_json(res))

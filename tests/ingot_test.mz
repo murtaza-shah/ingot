@@ -607,4 +607,44 @@ fn test_services_uds_presets_and_tune!() {
         },
         Result.Err(e) => Test.assert_true!(false, "parse_repo_url failed: " + e),
     }
+
+    // 6. --from-release URL parsing, multi-arch asset selection, & Nix synthesis
+    match Comp.parse_release_url("https://github.com/lightpanda-io/browser/releases/tag/1.0.11", "", "lightpanda") {
+        Result.Ok(rr) => {
+            Test.assert_eq!(rr.owner, "lightpanda-io", "parses release tag owner")
+            Test.assert_eq!(rr.repo, "browser", "parses release tag repo")
+            Test.assert_eq!(rr.tag, "1.0.11", "parses release tag")
+            Test.assert_eq!(rr.name, "lightpanda", "applies --name override on release URL")
+            Test.assert_eq!(rr.direct_asset_url, "", "tag URL has empty direct_asset_url")
+        },
+        Result.Err(e) => Test.assert_true!(false, "parse_release_url tag failed: " + e),
+    }
+    match Comp.parse_release_url("https://github.com/lightpanda-io/browser/releases/download/1.0.11/lightpanda-aarch64-macos", "", "lightpanda") {
+        Result.Ok(rr) => {
+            Test.assert_eq!(rr.tag, "1.0.11", "parses direct download tag")
+            Test.assert_true!(Str.ends_with(rr.direct_asset_url, "lightpanda-aarch64-macos"), "preserves direct download URL")
+        },
+        Result.Err(e) => Test.assert_true!(false, "parse_release_url download failed: " + e),
+    }
+
+    let raw_assets: [(str, str)] = [
+        ("lightpanda-aarch64-macos", "https://example/lp-mac-arm"),
+        ("lightpanda-x86_64-macos", "https://example/lp-mac-x64"),
+        ("lightpanda-aarch64-linux", "https://example/lp-lin-arm-gnu"),
+        ("lightpanda-aarch64-linux-musl", "https://example/lp-lin-arm-musl"),
+        ("lightpanda-aarch64-linux-musl.debug", "https://example/lp-debug"),
+        ("lightpanda-x86_64-linux-musl", "https://example/lp-lin-x64-musl"),
+        ("lightpanda-docs.tar.gz", "https://example/docs"),
+        ("lightpanda_1.0.11_arm64.deb", "https://example/deb"),
+    ]
+    let picked = Comp.select_release_assets(raw_assets)
+    Test.assert_eq!(len(picked), 4, "selects all 4 Nix platforms and skips debug/docs/deb")
+    Test.assert_eq!(picked[0].system, "aarch64-darwin", "picks aarch64-darwin")
+    Test.assert_eq!(picked[2].name, "lightpanda-aarch64-linux-musl", "prefers musl over glibc on Linux")
+
+    let rel_nix = Comp.render_release_derivation_nix("lightpanda", "1.0.11", "lightpanda", picked)
+    Test.assert_true!(Str.contains(rel_nix, "pkgs.stdenvNoCC.mkDerivation"), "release drv uses stdenvNoCC")
+    Test.assert_true!(Str.contains(rel_nix, "\"aarch64-darwin\""), "release drv includes aarch64-darwin")
+    Test.assert_true!(Str.contains(rel_nix, "\"x86_64-linux\""), "release drv includes x86_64-linux")
+    Test.assert_true!(Str.contains(rel_nix, "cp $src $out/bin/lightpanda"), "release drv installs raw binary")
 }
