@@ -2391,7 +2391,10 @@ fn service_start_block_sh(s: ServiceSpec, all_svcs: [ServiceSpec]) -> str {
             env_prefix = env_prefix + "      export " + e + "\n"
         }
     }
-    var out = "      echo \"  -> starting " + n + " (" + s.preset + ", " + s.transport + ")...\"\n" +
+    var out = "      if is_running \"" + n + "\"; then\n" +
+        "        echo \"  [already up] " + n + " (pid $(cat \"$INGOT_RUN/" + n + ".pid\"))\"\n" +
+        "      else\n" +
+        "      echo \"  -> starting " + n + " (" + s.preset + ", " + s.transport + ")...\"\n" +
         "      mkdir -p \"$INGOT_STATE/" + n + "\" \"$INGOT_STATE/logs\"\n" +
         "      INGOT_SVC_STATE=\"$INGOT_STATE/" + n + "\"\n" +
         "      INGOT_SVC_LOG=\"$INGOT_STATE/logs/" + n + ".log\"\n"
@@ -2549,6 +2552,7 @@ fn service_start_block_sh(s: ServiceSpec, all_svcs: [ServiceSpec]) -> str {
             out = out + "      wait_ready \"" + n + "\" 'bash -c \"exec 3<>/dev/tcp/127.0.0.1/" + p_str + "\" 2>/dev/null' \"$INGOT_SVC_LOG\"\n"
         }
     }
+    out = out + "      fi\n"
     return out
 }
 
@@ -2653,7 +2657,7 @@ pub fn generate_stack_services_nix(
         "pkgs.writeShellApplication {\n" +
         "  name = \"" + clean + "\";\n" +
         "  runtimeInputs = " + rt_list + ";\n" +
-        "  excludeShellChecks = [ \"SC2016\" \"SC2034\" ];\n" +
+        "  excludeShellChecks = [ \"SC2016\" \"SC2030\" \"SC2031\" \"SC2034\" ];\n" +
         "  text = ''\n" +
         "    set -euo pipefail\n" +
         cacert_snippet +
@@ -2663,9 +2667,13 @@ pub fn generate_stack_services_nix(
         "    mkdir -p \"$INGOT_RUN\" \"$INGOT_STATE/logs\" \"$PWD/.ingot\"\n" +
         "    ln -sfn \"$INGOT_RUN\" \"$PWD/.ingot/run\"\n" +
         exports_sh +
+        "    is_running() {\n" +
+        "      local pf=\"$INGOT_RUN/$1.pid\"\n" +
+        "      [ -f \"$pf\" ] && kill -0 \"$(cat \"$pf\")\" 2>/dev/null\n" +
+        "    }\n" +
         "    wait_ready() {\n" +
         "      local svc=\"$1\"; local probe=\"$2\"; local logf=\"$3\"; local i=0\n" +
-        "      while [ \"$i\" -lt 60 ]; do\n" +
+        "      while [ \"$i\" -lt 200 ]; do\n" +
         "        if eval \"$probe\"; then return 0; fi\n" +
         "        sleep 0.1\n" +
         "        i=$((i + 1))\n" +
@@ -2680,25 +2688,34 @@ pub fn generate_stack_services_nix(
         "        local pid; pid=$(cat \"$pf\")\n" +
         "        if kill -0 \"$pid\" 2>/dev/null; then\n" +
         "          kill -\"$sig\" \"$pid\" 2>/dev/null || true\n" +
+        "          pkill -\"$sig\" -P \"$pid\" 2>/dev/null || true\n" +
         "          local w=0\n" +
         "          while kill -0 \"$pid\" 2>/dev/null && [ \"$w\" -lt 40 ]; do sleep 0.1; w=$((w + 1)); done\n" +
-        "          kill -0 \"$pid\" 2>/dev/null && kill -KILL \"$pid\" 2>/dev/null || true\n" +
+        "          if kill -0 \"$pid\" 2>/dev/null; then\n" +
+        "            kill -KILL \"$pid\" 2>/dev/null || true\n" +
+        "            pkill -KILL -P \"$pid\" 2>/dev/null || true\n" +
+        "          fi\n" +
         "        fi\n" +
         "        rm -f \"$pf\"\n" +
         "      fi\n" +
-        "      rm -f \"$INGOT_RUN/$svc.sock\" \"$INGOT_RUN/$svc-admin.sock\"\n" +
+        "      rm -f \"$INGOT_RUN/$svc.sock\" \"$INGOT_RUN/$svc-admin.sock\" \"$INGOT_RUN/$svc\"/.s.PGSQL.*\n" +
+        "    }\n" +
+        "    stop_all() {\n" +
+        down_blocks +
         "    }\n" +
         "    cmd=\"''$" + "{1:-help}\"\n" +
         "    shift || true\n" +
         "    case \"$cmd\" in\n" +
         "      up)\n" +
         "        echo \"" + clean + " starting native services (sockets: $INGOT_RUN)...\"\n" +
+        "        trap 'echo \"error: startup failed — rolling back started services...\" >&2; stop_all' ERR\n" +
         up_blocks +
+        "        trap - ERR\n" +
         "        echo \"" + clean + " ready! Run 'eval \\\"\\$(nix run .#" + clean + " -- env)\\\"' or 'nix run .#" + clean + " -- status'.\"\n" +
         "        ;;\n" +
         "      down)\n" +
         "        echo \"" + clean + " stopping native services...\"\n" +
-        down_blocks +
+        "        stop_all\n" +
         "        echo \"" + clean + " stopped.\"\n" +
         "        ;;\n" +
         "      status)\n" +
