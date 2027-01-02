@@ -1,0 +1,327 @@
+import std.Conv
+import std.Math
+import std.Str
+import src.core.compose as Comp
+
+// Pure core for CoW stack snapshots (`ingot snapshot`) and isolated worktree forks (`ingot fork`).
+// Zero I/O, zero SQL, zero spawn — verified by `maza.toml` [[rule]] `core-is-pure`.
+
+pub struct PortBinding {
+    service: str,
+    base_port: i64,
+    fork_port: i64,
+}
+
+pub fn validate_name(raw: str) -> Result<str, str> {
+    let s = Str.trim(raw)
+    if len(s) == 0 {
+        return Result.Err("name cannot be empty")
+    }
+    if len(s) > 64 {
+        return Result.Err("name is too long (max 64 chars)")
+    }
+    if s == "." || s == ".." || s == "live" || s == "main" {
+        return Result.Err("'" + s + "' is a reserved name")
+    }
+    if Str.starts_with(s, "-") || Str.starts_with(s, ".") {
+        return Result.Err("name cannot start with '-' or '.'")
+    }
+    var i = 0
+    while i < len(s) {
+        let b = Str.byte_at(s, i)
+        let ok = (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) || b == 45 || b == 95 || b == 46
+        if !ok {
+            return Result.Err("name may only contain letters, digits, '-', '_', or '.'")
+        }
+        if b == 46 && i + 1 < len(s) && Str.byte_at(s, i + 1) == 46 {
+            return Result.Err("name cannot contain '..'")
+        }
+        i += 1
+    }
+    return Result.Ok(s)
+}
+
+// Deterministic 8-hex-char FNV-1a hash for collision-free `/tmp/ingot/<hash>` UDS run dirs.
+pub fn compute_fork_hash(base_dir: str, fork_name: str) -> str {
+    let input = base_dir + "::" + fork_name
+    var h: i64 = 2166136261
+    var i = 0
+    while i < len(input) {
+        let b = Str.byte_at(input, i)
+        h = Math.bit_xor(h, b)
+        h = Math.bit_and(h * 16777619, 4294967295)
+        i += 1
+    }
+    let hex = "0123456789abcdef"
+    var out = ""
+    var shift = 28
+    while shift >= 0 {
+        let nib = Math.bit_and(Math.ushr(h, shift), 15)
+        out = out + Str.substr(hex, nib, 1)
+        shift -= 4
+    }
+    return out
+}
+
+// Simple deterministic FNV-1a 64-bit-ish hex digest for `flake.lock` drift checks (pure, zero deps).
+pub fn lock_digest(content: str) -> str {
+    if len(content) == 0 { return "" }
+    let h1 = compute_fork_hash("lock1", content)
+    let h2 = compute_fork_hash("lock2", content)
+    return h1 + h2
+}
+
+// Pick the smallest positive port offset (1, 2, 3...) not currently in `used_offsets`.
+pub fn next_port_offset(used_offsets: [i64]) -> i64 {
+    var candidate: i64 = 1
+    while candidate < 10000 {
+        var taken = false
+        for u in used_offsets {
+            if u == candidate {
+                taken = true
+                break
+            }
+        }
+        if !taken { return candidate }
+        candidate += 1
+    }
+    return candidate
+}
+
+// Compute effective TCP / exposed ports for a fork given its `port_offset`.
+pub fn allocate_fork_ports(services: [Comp.ServiceSpec], port_offset: i64) -> [PortBinding] {
+    var out: [PortBinding] = []
+    for s in services {
+        if s.transport == "tcp" && s.port > 0 {
+            out = push(out, PortBinding {
+                service: s.name,
+                base_port: s.port,
+                fork_port: s.port + port_offset,
+            })
+        } else if s.expose > 0 {
+            out = push(out, PortBinding {
+                service: s.name,
+                base_port: s.expose,
+                fork_port: s.expose + port_offset,
+            })
+        }
+    }
+    return out
+}
+
+// Check if `flake.lock` or `git HEAD` drifted since a snapshot was taken.
+pub fn check_snapshot_drift(snap_lock_sha: str, cur_lock_sha: str, snap_git: str, cur_git: str) -> [str] {
+    var warnings: [str] = []
+    if len(snap_lock_sha) > 0 && len(cur_lock_sha) > 0 && snap_lock_sha != cur_lock_sha {
+        warnings = push(warnings, "flake.lock changed since snapshot (snapshot=" + Str.substr(snap_lock_sha, 0, 8) + ", current=" + Str.substr(cur_lock_sha, 0, 8) + "); pass --with-lock to restore matching Nix closure")
+    }
+    if len(snap_git) > 0 && len(cur_git) > 0 && snap_git != cur_git {
+        warnings = push(warnings, "git HEAD changed since snapshot (snapshot=" + snap_git + ", current=" + cur_git + ")")
+    }
+    return warnings
+}
+
+// Format bytes compactly for CLI tables ("0 B", "14.2 MB", "5.1 GB").
+pub fn fmt_bytes(bytes: i64) -> str {
+    if bytes <= 0 { return "0 B" }
+    if bytes < 1024 { return Conv.i64_to_str(bytes) + " B" }
+    if bytes < 1048576 {
+        let kb = bytes / 1024
+        return Conv.i64_to_str(kb) + " KB"
+    }
+    if bytes < 1073741824 {
+        let mb10 = (bytes * 10) / 1048576
+        return Conv.i64_to_str(mb10 / 10) + "." + Conv.i64_to_str(Math.abs(mb10 % 10)) + " MB"
+    }
+    let gb10 = (bytes * 10) / 1073741824
+    return Conv.i64_to_str(gb10 / 10) + "." + Conv.i64_to_str(Math.abs(gb10 % 10)) + " GB"
+}
+
+// ============================================================================
+// Pure `strict machine` Lifecycles
+// ============================================================================
+
+pub strict machine SnapshotLifecycle {
+    context {
+        name: str,
+        was_running: bool,
+        steps: i64,
+    }
+
+    initial state Idle
+    state Quiescing
+    state Cloning
+    state Resuming
+    state Committed(cow_mode: str)
+    state Aborted(reason: str)
+
+    on Idle, BeginQuiesce -> {
+        ctx.steps += 1
+        Quiescing
+    }
+
+    on Idle, SkipQuiesce -> {
+        ctx.steps += 1
+        Cloning
+    }
+
+    on Quiescing, Quiesced -> {
+        ctx.steps += 1
+        Cloning
+    }
+
+    on Cloning, Cloned(cow_mode: str) -> {
+        ctx.steps += 1
+        if ctx.was_running {
+            Resuming
+        } else {
+            Committed(cow_mode)
+        }
+    }
+
+    on Resuming, Resumed(cow_mode: str) -> {
+        ctx.steps += 1
+        Committed(cow_mode)
+    }
+
+    on Quiescing | Cloning | Resuming, Fail(reason: str) -> {
+        ctx.steps += 1
+        Aborted(reason)
+    }
+}
+
+pub strict machine RewindLifecycle {
+    context {
+        name: str,
+        was_running: bool,
+        steps: i64,
+    }
+
+    initial state Idle
+    state Stopping
+    state Swapping
+    state Starting
+    state RestoringPrev
+    state Ready
+    state Failed(reason: str)
+
+    on Idle, StopServices -> {
+        ctx.steps += 1
+        Stopping
+    }
+
+    on Idle, SkipStop -> {
+        ctx.steps += 1
+        Swapping
+    }
+
+    on Stopping, Stopped -> {
+        ctx.steps += 1
+        Swapping
+    }
+
+    on Swapping, Swapped -> {
+        ctx.steps += 1
+        if ctx.was_running {
+            Starting
+        } else {
+            Ready
+        }
+    }
+
+    on Swapping, SwapFailed -> {
+        ctx.steps += 1
+        RestoringPrev
+    }
+
+    on RestoringPrev, PrevRestored(reason: str) -> {
+        ctx.steps += 1
+        Failed(reason)
+    }
+
+    on Starting, Started -> {
+        ctx.steps += 1
+        Ready
+    }
+
+    on Stopping | Starting, Abort(reason: str) -> {
+        ctx.steps += 1
+        Failed(reason)
+    }
+}
+
+pub strict machine ForkLifecycle {
+    context {
+        name: str,
+        steps: i64,
+    }
+
+    initial state Idle
+    state WorktreeReady(path: str)
+    state StateCloned(cow_mode: str)
+    state PortsAllocated(offset: i64)
+    state Active(offset: i64)
+    state RolledBack(reason: str)
+
+    on Idle, PrepareWorktree(path: str) -> {
+        ctx.steps += 1
+        WorktreeReady(path)
+    }
+
+    on WorktreeReady, CloneState(cow_mode: str) -> {
+        ctx.steps += 1
+        StateCloned(cow_mode)
+    }
+
+    on StateCloned, AllocatePorts(offset: i64) -> {
+        ctx.steps += 1
+        PortsAllocated(offset)
+    }
+
+    on PortsAllocated, Activate -> {
+        ctx.steps += 1
+        Active(offset)
+    }
+
+    on WorktreeReady | StateCloned | PortsAllocated, Rollback(reason: str) -> {
+        ctx.steps += 1
+        RolledBack(reason)
+    }
+}
+
+// Inline pure expect tests
+expect match validate_name("seeded-5gb") {
+    Result.Ok(v) => v == "seeded-5gb",
+    Result.Err(_) => false,
+}
+
+expect match validate_name("../escape") {
+    Result.Ok(_) => false,
+    Result.Err(_) => true,
+}
+
+expect match validate_name("live") {
+    Result.Ok(_) => false,
+    Result.Err(_) => true,
+}
+
+expect len(compute_fork_hash("/repo", "feat-a")) == 8
+expect compute_fork_hash("/repo", "feat-a") != compute_fork_hash("/repo", "feat-b")
+expect next_port_offset([1, 2, 4]) == 3
+
+expect {
+    let m0 = SnapshotLifecycle.new(SnapshotLifecycleCtx { name: "s1", was_running: true, steps: 0 })
+    match SnapshotLifecycle.send(m0, SnapshotLifecycleEvent.BeginQuiesce) {
+        Result.Ok(m1) => match SnapshotLifecycle.send(m1, SnapshotLifecycleEvent.Quiesced) {
+            Result.Ok(m2) => match SnapshotLifecycle.send(m2, SnapshotLifecycleEvent.Cloned("apfs-clone")) {
+                Result.Ok(m3) => match SnapshotLifecycle.send(m3, SnapshotLifecycleEvent.Resumed("apfs-clone")) {
+                    Result.Ok(m4) => m4.state == SnapshotLifecycleState.Committed("apfs-clone") && m4.ctx.steps == 4,
+                    Result.Err(_) => false,
+                },
+                Result.Err(_) => false,
+            },
+            Result.Err(_) => false,
+        },
+        Result.Err(_) => false,
+    }
+}

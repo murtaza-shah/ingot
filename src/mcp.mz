@@ -10,6 +10,7 @@ import src.core.compose as Comp
 import src.core.doctor as Doc
 import src.core.flake as Flake
 import src.nix_ops as NixOps
+import src.snapshot_ops as SnapOps
 import src.store as Store
 
 // Shared JSON encoders + JSON-RPC 2.0 Stdio MCP Server for Coding Agents.
@@ -188,6 +189,88 @@ pub fn encode_provenance_json(r: ComposeOps.ProvenanceReport) -> str {
         Json.entry("total_bytes", Json.encode_i64(r.total_bytes)),
         Json.entry("closure", Json.array(cl)),
     ])
+}
+
+pub fn encode_snap_save_json(r: SnapOps.SnapSaveResult) -> str {
+    return Json.object([
+        Json.entry("name", Json.encode_str(r.name)),
+        Json.entry("snap_dir", Json.encode_str(r.snap_dir)),
+        Json.entry("cow_mode", Json.encode_str(r.cow_mode)),
+        Json.entry("logical_bytes", Json.encode_i64(r.logical_bytes)),
+        Json.entry("git_head", Json.encode_str(r.git_head)),
+        Json.entry("flake_lock_sha", Json.encode_str(r.flake_lock_sha)),
+        Json.entry("services", Json.encode_str(r.services_csv)),
+        Json.entry("quiesced", Json.encode_bool(r.quiesced)),
+        Json.entry("elapsed_ms", Json.encode_i64(r.elapsed_ms)),
+    ])
+}
+
+pub fn encode_snap_list_json(snaps: [Store.StackSnapshot]) -> str {
+    var items: [str] = []
+    for s in snaps {
+        items = push(items, Json.object([
+            Json.entry("name", Json.encode_str(s.name)),
+            Json.entry("created_ms", Json.encode_i64(s.created_ms)),
+            Json.entry("git_head", Json.encode_str(s.git_head)),
+            Json.entry("flake_lock_sha", Json.encode_str(s.flake_lock_sha)),
+            Json.entry("services", Json.encode_str(s.services_csv)),
+            Json.entry("logical_bytes", Json.encode_i64(s.logical_bytes)),
+            Json.entry("cow_mode", Json.encode_str(s.cow_mode)),
+        ]))
+    }
+    return Json.object([Json.entry("snapshots", Json.array(items))])
+}
+
+pub fn encode_snap_rewind_json(r: SnapOps.SnapRewindResult) -> str {
+    return Json.object([
+        Json.entry("name", Json.encode_str(r.name)),
+        Json.entry("cow_mode", Json.encode_str(r.cow_mode)),
+        Json.entry("logical_bytes", Json.encode_i64(r.logical_bytes)),
+        Json.entry("restored_lock", Json.encode_bool(r.restored_lock)),
+        Json.entry("restarted", Json.encode_bool(r.restarted)),
+        Json.entry("warnings", json_str_arr(r.warnings)),
+        Json.entry("elapsed_ms", Json.encode_i64(r.elapsed_ms)),
+    ])
+}
+
+pub fn encode_fork_create_json(r: SnapOps.ForkCreateResult) -> str {
+    return Json.object([
+        Json.entry("name", Json.encode_str(r.name)),
+        Json.entry("worktree_path", Json.encode_str(r.worktree_path)),
+        Json.entry("branch", Json.encode_str(r.branch)),
+        Json.entry("base_snapshot", Json.encode_str(r.base_snapshot)),
+        Json.entry("stack_hash", Json.encode_str(r.stack_hash)),
+        Json.entry("run_dir", Json.encode_str(r.run_dir)),
+        Json.entry("state_dir", Json.encode_str(r.state_dir)),
+        Json.entry("port_offset", Json.encode_i64(r.port_offset)),
+        Json.entry("ports", Json.encode_str(r.ports_csv)),
+        Json.entry("cow_mode", Json.encode_str(r.cow_mode)),
+        Json.entry("logical_bytes", Json.encode_i64(r.logical_bytes)),
+        Json.entry("started", Json.encode_bool(r.started)),
+        Json.entry("elapsed_ms", Json.encode_i64(r.elapsed_ms)),
+    ])
+}
+
+pub fn encode_fork_list_json(forks: [SnapOps.ForkListItem]) -> str {
+    var items: [str] = []
+    for it in forks {
+        let f = it.fork
+        items = push(items, Json.object([
+            Json.entry("name", Json.encode_str(f.name)),
+            Json.entry("running", Json.encode_bool(it.running)),
+            Json.entry("active_pids", Json.encode_i64(it.active_pids)),
+            Json.entry("worktree_path", Json.encode_str(f.worktree_path)),
+            Json.entry("branch", Json.encode_str(f.branch)),
+            Json.entry("base_snapshot", Json.encode_str(f.base_snapshot)),
+            Json.entry("stack_hash", Json.encode_str(f.stack_hash)),
+            Json.entry("run_dir", Json.encode_str(f.run_dir)),
+            Json.entry("state_dir", Json.encode_str(f.state_dir)),
+            Json.entry("port_offset", Json.encode_i64(f.port_offset)),
+            Json.entry("ports", Json.encode_str(f.ports_csv)),
+            Json.entry("created_ms", Json.encode_i64(f.created_ms)),
+        ]))
+    }
+    return Json.object([Json.entry("forks", Json.array(items))])
 }
 
 fn store_path_label(sp: str) -> str {
@@ -532,7 +615,80 @@ fn tools_list_json() -> str {
             ])),
         ])),
     ])
-    return Json.object([Json.entry("tools", Json.array([t_find, t_scan, t_add, t_check, t_diag, t_sh2, t_rb, t_compose, t_oci, t_cache, t_prov]))])
+    let t_snap_save = Json.object([
+        Json.entry("name", Json.encode_str("ingot_snapshot_save")),
+        Json.entry("description", Json.encode_str("Take an instant Copy-on-Write (APFS/reflink) snapshot of the stack's live service state (.ingot/state) + flake.lock + git HEAD.")),
+        Json.entry("inputSchema", Json.object([
+            Json.entry("type", Json.encode_str("object")),
+            Json.entry("properties", Json.object([
+                Json.entry("name", Json.object([Json.entry("type", Json.encode_str("string"))])),
+                Json.entry("project_dir", Json.object([Json.entry("type", Json.encode_str("string"))])),
+            ])),
+            Json.entry("required", Json.array([Json.encode_str("name")])),
+        ])),
+    ])
+    let t_snap_list = Json.object([
+        Json.entry("name", Json.encode_str("ingot_snapshot_list")),
+        Json.entry("description", Json.encode_str("List saved CoW stack snapshots with logical size, git HEAD, and flake.lock digest.")),
+        Json.entry("inputSchema", Json.object([
+            Json.entry("type", Json.encode_str("object")),
+            Json.entry("properties", Json.object([
+                Json.entry("project_dir", Json.object([Json.entry("type", Json.encode_str("string"))])),
+            ])),
+        ])),
+    ])
+    let t_snap_rewind = Json.object([
+        Json.entry("name", Json.encode_str("ingot_snapshot_rewind")),
+        Json.entry("description", Json.encode_str("Atomically rewind the stack's live state (.ingot/state) to a saved CoW snapshot, optionally restoring flake.lock (with_lock: true).")),
+        Json.entry("inputSchema", Json.object([
+            Json.entry("type", Json.encode_str("object")),
+            Json.entry("properties", Json.object([
+                Json.entry("name", Json.object([Json.entry("type", Json.encode_str("string"))])),
+                Json.entry("with_lock", Json.object([Json.entry("type", Json.encode_str("boolean"))])),
+                Json.entry("project_dir", Json.object([Json.entry("type", Json.encode_str("string"))])),
+            ])),
+            Json.entry("required", Json.array([Json.encode_str("name")])),
+        ])),
+    ])
+    let t_fork_create = Json.object([
+        Json.entry("name", Json.encode_str("ingot_fork_create")),
+        Json.entry("description", Json.encode_str("Spawn an isolated parallel stack fork (git worktree + CoW-cloned DB/cache state + collision-free UDS run_dir + offset TCP ports).")),
+        Json.entry("inputSchema", Json.object([
+            Json.entry("type", Json.encode_str("object")),
+            Json.entry("properties", Json.object([
+                Json.entry("name", Json.object([Json.entry("type", Json.encode_str("string"))])),
+                Json.entry("from", Json.object([Json.entry("type", Json.encode_str("string"))])),
+                Json.entry("branch", Json.object([Json.entry("type", Json.encode_str("string"))])),
+                Json.entry("no_worktree", Json.object([Json.entry("type", Json.encode_str("boolean"))])),
+                Json.entry("project_dir", Json.object([Json.entry("type", Json.encode_str("string"))])),
+            ])),
+            Json.entry("required", Json.array([Json.encode_str("name")])),
+        ])),
+    ])
+    let t_fork_list = Json.object([
+        Json.entry("name", Json.encode_str("ingot_fork_list")),
+        Json.entry("description", Json.encode_str("List active stack forks with running status, worktree path, UDS run_dir, and allocated ports.")),
+        Json.entry("inputSchema", Json.object([
+            Json.entry("type", Json.encode_str("object")),
+            Json.entry("properties", Json.object([
+                Json.entry("project_dir", Json.object([Json.entry("type", Json.encode_str("string"))])),
+            ])),
+        ])),
+    ])
+    let t_fork_drop = Json.object([
+        Json.entry("name", Json.encode_str("ingot_fork_drop")),
+        Json.entry("description", Json.encode_str("Stop services and cleanly remove a stack fork (UDS sockets, CoW state, and git worktree unless keep_worktree: true).")),
+        Json.entry("inputSchema", Json.object([
+            Json.entry("type", Json.encode_str("object")),
+            Json.entry("properties", Json.object([
+                Json.entry("name", Json.object([Json.entry("type", Json.encode_str("string"))])),
+                Json.entry("keep_worktree", Json.object([Json.entry("type", Json.encode_str("boolean"))])),
+                Json.entry("project_dir", Json.object([Json.entry("type", Json.encode_str("string"))])),
+            ])),
+            Json.entry("required", Json.array([Json.encode_str("name")])),
+        ])),
+    ])
+    return Json.object([Json.entry("tools", Json.array([t_find, t_scan, t_add, t_check, t_diag, t_sh2, t_rb, t_compose, t_oci, t_cache, t_prov, t_snap_save, t_snap_list, t_snap_rewind, t_fork_create, t_fork_list, t_fork_drop]))])
 }
 
 pub fn handle_rpc_line!(default_dir: str, line: str) -> str {
@@ -716,6 +872,54 @@ pub fn handle_rpc_line!(default_dir: str, line: str) -> str {
                     }
                     return rpc_ok(id_raw, tool_res(body, false))
                 },
+                Result.Err(e) => return rpc_ok(id_raw, tool_res(e, true)),
+            }
+        }
+        if name == "ingot_snapshot_save" {
+            let sname = Json.as_str(Json.get(args, "name"))
+            match SnapOps.snapshot_save!(dir, sname) {
+                Result.Ok(r) => return rpc_ok(id_raw, tool_res(encode_snap_save_json(r), false)),
+                Result.Err(e) => return rpc_ok(id_raw, tool_res(e, true)),
+            }
+        }
+        if name == "ingot_snapshot_list" {
+            match SnapOps.snapshot_list!(dir) {
+                Result.Ok(snaps) => return rpc_ok(id_raw, tool_res(encode_snap_list_json(snaps), false)),
+                Result.Err(e) => return rpc_ok(id_raw, tool_res(e, true)),
+            }
+        }
+        if name == "ingot_snapshot_rewind" {
+            let sname = Json.as_str(Json.get(args, "name"))
+            let with_lock = Json.has(args, "with_lock") && Json.as_bool(Json.get(args, "with_lock"))
+            match SnapOps.snapshot_rewind!(dir, sname, with_lock) {
+                Result.Ok(r) => return rpc_ok(id_raw, tool_res(encode_snap_rewind_json(r), false)),
+                Result.Err(e) => return rpc_ok(id_raw, tool_res(e, true)),
+            }
+        }
+        if name == "ingot_fork_create" {
+            let fname = Json.as_str(Json.get(args, "name"))
+            let from_ref = if Json.has(args, "from") { Json.as_str(Json.get(args, "from")) } else { "live" }
+            let branch = if Json.has(args, "branch") { Json.as_str(Json.get(args, "branch")) } else { "" }
+            let no_wt = Json.has(args, "no_worktree") && Json.as_bool(Json.get(args, "no_worktree"))
+            match SnapOps.fork_create!(dir, fname, from_ref, branch, no_wt) {
+                Result.Ok(r) => return rpc_ok(id_raw, tool_res(encode_fork_create_json(r), false)),
+                Result.Err(e) => return rpc_ok(id_raw, tool_res(e, true)),
+            }
+        }
+        if name == "ingot_fork_list" {
+            match SnapOps.fork_list!(dir) {
+                Result.Ok(forks) => return rpc_ok(id_raw, tool_res(encode_fork_list_json(forks), false)),
+                Result.Err(e) => return rpc_ok(id_raw, tool_res(e, true)),
+            }
+        }
+        if name == "ingot_fork_drop" {
+            let fname = Json.as_str(Json.get(args, "name"))
+            let keep_wt = Json.has(args, "keep_worktree") && Json.as_bool(Json.get(args, "keep_worktree"))
+            match SnapOps.fork_drop!(dir, fname, keep_wt) {
+                Result.Ok(dropped) => return rpc_ok(id_raw, tool_res(Json.object([
+                    Json.entry("status", Json.encode_str("dropped")),
+                    Json.entry("name", Json.encode_str(dropped)),
+                ]), false)),
                 Result.Err(e) => return rpc_ok(id_raw, tool_res(e, true)),
             }
         }

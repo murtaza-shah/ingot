@@ -1,12 +1,15 @@
 import std.Fs
+import std.Os
 import std.Str
 import std.Test
 import src.compose_ops as ComposeOps
 import src.core.compose as Comp
 import src.core.doctor as Doc
 import src.core.flake as Flake
+import src.core.snapshot as Snap
 import src.mcp as Mcp
 import src.nix_ops as NixOps
+import src.snapshot_ops as SnapOps
 import src.store as Store
 
 fn test_nix_error_doctor!() {
@@ -647,4 +650,164 @@ fn test_services_uds_presets_and_tune!() {
     Test.assert_true!(Str.contains(rel_nix, "\"aarch64-darwin\""), "release drv includes aarch64-darwin")
     Test.assert_true!(Str.contains(rel_nix, "\"x86_64-linux\""), "release drv includes x86_64-linux")
     Test.assert_true!(Str.contains(rel_nix, "cp $src $out/bin/lightpanda"), "release drv installs raw binary")
+}
+
+fn test_cow_snapshots_and_worktree_forks!() {
+    // 1. Pure snapshot/fork core helpers & strict machine lifecycles
+    match Snap.validate_name("seeded-5gb") {
+        Result.Ok(v) => Test.assert_eq!(v, "seeded-5gb", "accepts valid snapshot name"),
+        Result.Err(e) => Test.assert_true!(false, "unexpected validate_name error: " + e),
+    }
+    match Snap.validate_name("live") {
+        Result.Ok(_) => Test.assert_true!(false, "should reject reserved name 'live'"),
+        Result.Err(_) => Test.assert_true!(true, "rejects reserved name 'live'"),
+    }
+    match Snap.validate_name("../bad") {
+        Result.Ok(_) => Test.assert_true!(false, "should reject path traversal"),
+        Result.Err(_) => Test.assert_true!(true, "rejects path traversal"),
+    }
+
+    let h1 = Snap.compute_fork_hash("/tmp/repo", "feat-a")
+    let h2 = Snap.compute_fork_hash("/tmp/repo", "feat-b")
+    Test.assert_eq!(len(h1), 8, "fork hash is 8 hex chars")
+    Test.assert_true!(h1 != h2, "distinct fork names yield distinct UDS hashes")
+    Test.assert_eq!(Snap.next_port_offset([1, 2, 4]), 3, "picks smallest free port offset")
+
+    let drift = Snap.check_snapshot_drift("aaaa1111bbbb2222", "cccc3333dddd4444", "abc1234", "def5678")
+    Test.assert_eq!(len(drift), 2, "detects both flake.lock and git HEAD drift")
+
+    // Strict machine rejects illegal transition (Committing/Cloning before Quiescing/SkipQuiesce)
+    let sm0 = Snap.SnapshotLifecycle.new(Snap.SnapshotLifecycleCtx { name: "s", was_running: false, steps: 0 })
+    match Snap.SnapshotLifecycle.send(sm0, Snap.SnapshotLifecycleEvent.Cloned("apfs-clone")) {
+        Result.Ok(_) => Test.assert_true!(false, "strict machine should reject Cloned from Idle"),
+        Result.Err(_) => Test.assert_true!(true, "strict machine rejects illegal Cloned from Idle"),
+    }
+
+    // 2. Native supervisor includes INGOT_PORT_OFFSET & quiesce subcommand
+    let svc_toml =
+        "[services.postgres]\npackage = \"pkgs.postgresql_18\"\ntransport = \"unix\"\n\n" +
+        "[services.redis]\npackage = \"pkgs.redis\"\ntransport = \"unix\"\n\n" +
+        "[services.edge]\npackage = \"pkgs.caddy\"\nport = 8080\nupstream = \"postgres\"\n"
+    let svcs = Comp.parse_ingot_toml_services(svc_toml)
+    let bindings = Snap.allocate_fork_ports(svcs, 2)
+    Test.assert_eq!(len(bindings), 1, "allocates offset port for TCP caddy edge")
+    Test.assert_eq!(bindings[0].fork_port, 8082, "offsets caddy port 8080 + 2 = 8082")
+
+    let sup_nix = Comp.generate_stack_services_nix("demo-stack", [], "", [], svcs)
+    Test.assert_true!(Str.contains(sup_nix, "INGOT_PORT_OFFSET"), "supervisor supports INGOT_PORT_OFFSET")
+    Test.assert_true!(Str.contains(sup_nix, "quiesce)"), "supervisor exposes quiesce subcommand")
+    Test.assert_true!(Str.contains(sup_nix, "CHECKPOINT;"), "quiesce checkpoints postgres")
+    Test.assert_true!(Str.contains(sup_nix, "redis-cli -s \"$INGOT_RUN/redis.sock\" SAVE"), "quiesce saves redis RDB")
+
+    // 3. End-to-end CoW snapshot save -> mutate -> rewind (with_lock) + git worktree fork -> exec -> drop
+    let root = "/tmp/ingot_snap_fork_test"
+    let repo = root + "/app"
+    let _ = Os.cmd("rm", ["-rf", root]) |> Os.exec_with!
+    let _ = Fs.mkdir_all!(repo + "/.ingot/state/postgres")
+    let _ = Fs.write_file!(repo + "/ingot.toml", svc_toml)
+    let _ = Fs.write_file!(repo + "/flake.nix", "{ outputs = { self }: {}; }\n")
+    let _ = Fs.write_file!(repo + "/flake.lock", "{\"version\":7,\"nodes\":{\"v\":1}}\n")
+    let _ = Fs.write_file!(repo + "/.ingot/state/postgres/data.txt", "seed-row-v1\n")
+
+    // Init a real git repo so `ingot fork` exercises actual `git worktree add/remove`
+    let _ = Os.cmd("git", ["init", "-q"]) |> Os.with_cwd(repo) |> Os.exec_with!
+    let _ = Os.cmd("git", ["config", "user.email", "test@ingot.local"]) |> Os.with_cwd(repo) |> Os.exec_with!
+    let _ = Os.cmd("git", ["config", "user.name", "Ingot Test"]) |> Os.with_cwd(repo) |> Os.exec_with!
+    let _ = Os.cmd("git", ["add", "ingot.toml", "flake.nix", "flake.lock"]) |> Os.with_cwd(repo) |> Os.exec_with!
+    let _ = Os.cmd("git", ["commit", "-q", "-m", "init"]) |> Os.with_cwd(repo) |> Os.exec_with!
+
+    // Save snapshot
+    match SnapOps.snapshot_save!(repo, "seeded-v1") {
+        Result.Ok(sr) => {
+            Test.assert_eq!(sr.name, "seeded-v1", "saved snapshot name")
+            Test.assert_true!(sr.cow_mode == "apfs-clone" || sr.cow_mode == "reflink" || sr.cow_mode == "copy", "records valid cow_mode")
+            Test.assert_true!(len(sr.git_head) >= 7, "records git HEAD")
+            Test.assert_true!(len(sr.flake_lock_sha) == 16, "records flake.lock digest")
+        },
+        Result.Err(e) => Test.assert_true!(false, "snapshot_save failed: " + e),
+    }
+
+    // List snapshots
+    match SnapOps.snapshot_list!(repo) {
+        Result.Ok(snaps) => {
+            Test.assert_eq!(len(snaps), 1, "lists 1 saved snapshot")
+            Test.assert_eq!(snaps[0].name, "seeded-v1", "snapshot name matches")
+        },
+        Result.Err(e) => Test.assert_true!(false, "snapshot_list failed: " + e),
+    }
+
+    // Mutate live state + flake.lock, then rewind with --with-lock
+    let _ = Fs.write_file!(repo + "/.ingot/state/postgres/data.txt", "corrupted-migration\n")
+    let _ = Fs.write_file!(repo + "/flake.lock", "{\"version\":7,\"nodes\":{\"v\":2}}\n")
+    match SnapOps.snapshot_rewind!(repo, "seeded-v1", true) {
+        Result.Ok(rw) => {
+            Test.assert_eq!(rw.name, "seeded-v1", "rewound to seeded-v1")
+            Test.assert_true!(rw.restored_lock, "restored flake.lock with --with-lock")
+            Test.assert_true!(len(rw.warnings) >= 1, "emits flake.lock drift warning")
+        },
+        Result.Err(e) => Test.assert_true!(false, "snapshot_rewind failed: " + e),
+    }
+    match Fs.read_file!(repo + "/.ingot/state/postgres/data.txt") {
+        Result.Ok(content) => Test.assert_eq!(Str.trim(content), "seed-row-v1", "CoW rewind restored original DB state"),
+        Result.Err(e) => Test.assert_true!(false, "read rewound state failed: " + e),
+    }
+    match Fs.read_file!(repo + "/flake.lock") {
+        Result.Ok(lk) => Test.assert_true!(Str.contains(lk, "\"v\":1"), "restored original flake.lock"),
+        Result.Err(e) => Test.assert_true!(false, "read rewound lock failed: " + e),
+    }
+
+    // Create two parallel forks from snapshot 'seeded-v1'
+    match SnapOps.fork_create!(repo, "feat-billing", "seeded-v1", "", false) {
+        Result.Ok(f1) => {
+            Test.assert_eq!(f1.name, "feat-billing", "fork1 name")
+            Test.assert_eq!(f1.port_offset, 1, "fork1 gets port_offset 1")
+            Test.assert_eq!(f1.ports_csv, "edge:8081", "fork1 offsets caddy port to 8081")
+            Test.assert_true!(Fs.exists!(f1.worktree_path + "/ingot.toml"), "fork1 created real git worktree")
+            // Mutate fork1 state and ensure main repo state is untouched
+            let _ = Fs.write_file!(f1.state_dir + "/postgres/data.txt", "fork1-only-data\n")
+            match Fs.read_file!(repo + "/.ingot/state/postgres/data.txt") {
+                Result.Ok(mc) => Test.assert_eq!(Str.trim(mc), "seed-row-v1", "mutating fork1 state does not affect main state"),
+                Result.Err(e) => Test.assert_true!(false, "read main state failed: " + e),
+            }
+        },
+        Result.Err(e) => Test.assert_true!(false, "fork_create feat-billing failed: " + e),
+    }
+
+    match SnapOps.fork_create!(repo, "agent-pr-42", "seeded-v1", "", true) {
+        Result.Ok(f2) => {
+            Test.assert_eq!(f2.port_offset, 2, "fork2 gets non-conflicting port_offset 2")
+            Test.assert_eq!(f2.ports_csv, "edge:8082", "fork2 offsets caddy port to 8082")
+        },
+        Result.Err(e) => Test.assert_true!(false, "fork_create agent-pr-42 failed: " + e),
+    }
+
+    // Verify fork_exec injects isolated INGOT_FORK & INGOT_PORT_OFFSET
+    match SnapOps.fork_exec!(repo, "feat-billing", ["sh", "-c", "printf '%s:%s' \"$INGOT_FORK\" \"$INGOT_PORT_OFFSET\""]) {
+        Result.Ok(o) => {
+            Test.assert_eq!(o.status, 0, "fork_exec succeeded")
+            Test.assert_eq!(o.stdout, "feat-billing:1", "fork_exec wires INGOT_FORK & INGOT_PORT_OFFSET")
+        },
+        Result.Err(e) => Test.assert_true!(false, "fork_exec failed: " + e),
+    }
+
+    // Verify MCP JSON-RPC for snapshot_list & fork_list
+    let mcp_snaps = Mcp.handle_rpc_line!(repo, "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"ingot_snapshot_list\",\"arguments\":{}}}")
+    Test.assert_true!(Str.contains(mcp_snaps, "seeded-v1"), "MCP ingot_snapshot_list returns seeded-v1")
+    let mcp_forks = Mcp.handle_rpc_line!(repo, "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"ingot_fork_list\",\"arguments\":{}}}")
+    Test.assert_true!(Str.contains(mcp_forks, "feat-billing") && Str.contains(mcp_forks, "agent-pr-42"), "MCP ingot_fork_list returns both forks")
+
+    // Drop forks & remove snapshot cleanly
+    match SnapOps.fork_drop!(repo, "feat-billing", false) {
+        Result.Ok(d) => Test.assert_eq!(d, "feat-billing", "dropped feat-billing"),
+        Result.Err(e) => Test.assert_true!(false, "fork_drop feat-billing failed: " + e),
+    }
+    match SnapOps.fork_drop!(repo, "agent-pr-42", false) {
+        Result.Ok(d) => Test.assert_eq!(d, "agent-pr-42", "dropped agent-pr-42"),
+        Result.Err(e) => Test.assert_true!(false, "fork_drop agent-pr-42 failed: " + e),
+    }
+    match SnapOps.snapshot_remove!(repo, "seeded-v1") {
+        Result.Ok(r) => Test.assert_eq!(r, "seeded-v1", "removed seeded-v1"),
+        Result.Err(e) => Test.assert_true!(false, "snapshot_remove failed: " + e),
+    }
+    let _ = Os.cmd("rm", ["-rf", root]) |> Os.exec_with!
 }

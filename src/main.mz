@@ -8,8 +8,10 @@ import src.cache as Cache
 import src.compose_ops as ComposeOps
 import src.core.compose as Comp
 import src.core.doctor as Doc
+import src.core.snapshot as Snap
 import src.nix_ops as NixOps
 import src.mcp as Mcp
+import src.snapshot_ops as SnapOps
 import src.store as Store
 import src.tui as Tui
 
@@ -27,6 +29,8 @@ fn print_help!() {
     Io.println!("  ingot compose <url> [--from-release] [--tune native] [--oci] [--subdir S]    Compose & build any Git repo or Release")
     Io.println!("  ingot oci <pkg> [--arch linux/amd64] [--jar glob]                     Wrap pkg/JAR/WAR as OCI image")
     Io.println!("  ingot stack [name] [--entry F] [--with P] [--native|--bundle|--oci-bundle]  Fuse composed repos into one stack")
+    Io.println!("  ingot snapshot save|ls|rewind|rm [name]      Instant CoW stack state snapshots (APFS/reflink)")
+    Io.println!("  ingot fork <name>|ls|exec|drop [--from S]    Spawn isolated worktree + CoW state + UDS stack fork")
     Io.println!("  ingot cache setup <url> [pubkey]             Wire S3/GCS/Artifactory substituter into flake.nix")
     Io.println!("  ingot cache push <dest> [target]             Sign & push Nix closure to S3/GCS/file binary cache")
     Io.println!("  ingot provenance <target> [--format cyclonedx|slsa|json]  Export SBOM / SLSA provenance & Artifactory audit")
@@ -67,7 +71,7 @@ fn fmt_mb(bytes: i64) -> str {
 }
 
 fn is_known_cmd(c: str) -> bool {
-    return c == "init" || c == "scan" || c == "find" || c == "teach" || c == "add" || c == "remove" || c == "rm" || c == "compose" || c == "oci" || c == "stack" || c == "cache" || c == "provenance" || c == "check" || c == "doctor" || c == "vet" || c == "rollback" || c == "sh2-sync" || c == "index" || c == "stats" || c == "mcp" || c == "help" || c == "-h" || c == "--help"
+    return c == "init" || c == "scan" || c == "find" || c == "teach" || c == "add" || c == "remove" || c == "rm" || c == "compose" || c == "oci" || c == "stack" || c == "snapshot" || c == "fork" || c == "cache" || c == "provenance" || c == "check" || c == "doctor" || c == "vet" || c == "rollback" || c == "sh2-sync" || c == "index" || c == "stats" || c == "mcp" || c == "help" || c == "-h" || c == "--help"
 }
 
 fn flag_vals(args: [str], flag: str) -> [str] {
@@ -437,6 +441,222 @@ fn main!() {
                     Os.exit!(1)
                 },
             }
+        }
+        return
+    }
+
+    if cmd == "snapshot" {
+        if len(args) < 3 {
+            Io.eprintln!("usage: ingot snapshot save <name> | ls | rewind <name> [--with-lock] | rm <name> [--dir D] [--json]")
+            Os.exit!(1)
+        }
+        let sub = args[2]
+        if sub == "save" {
+            if len(args) < 4 {
+                Io.eprintln!("usage: ingot snapshot save <name> [--dir D] [--json]")
+                Os.exit!(1)
+            }
+            match SnapOps.snapshot_save!(dir, args[3]) {
+                Result.Ok(r) => {
+                    if want_json {
+                        Io.println!(Mcp.encode_snap_save_json(r))
+                    } else {
+                        if r.quiesced {
+                            Io.println!("  quiesced: running services flushed & paused cleanly")
+                        }
+                        Io.println!("  cloned:   .ingot/state -> ${r.snap_dir} (" + Snap.fmt_bytes(r.logical_bytes) + " logical, ${r.cow_mode}, ${r.elapsed_ms}ms)")
+                        if len(r.git_head) > 0 || len(r.flake_lock_sha) > 0 {
+                            let lsha = if len(r.flake_lock_sha) >= 8 { Str.substr(r.flake_lock_sha, 0, 8) } else { r.flake_lock_sha }
+                            Io.println!("  pinned:   git@${r.git_head} · flake.lock@${lsha}")
+                        }
+                        Io.println!("Saved snapshot '${r.name}'")
+                    }
+                },
+                Result.Err(e) => {
+                    Io.eprintln!("error: " + e)
+                    Os.exit!(1)
+                },
+            }
+            return
+        }
+        if sub == "ls" || sub == "list" {
+            match SnapOps.snapshot_list!(dir) {
+                Result.Ok(snaps) => {
+                    if want_json {
+                        Io.println!(Mcp.encode_snap_list_json(snaps))
+                    } else if len(snaps) == 0 {
+                        Io.println!("No stack snapshots saved yet. Run `ingot snapshot save <name>`.")
+                    } else {
+                        Io.println!("Stack snapshots (${len(snaps)}):")
+                        for s in snaps {
+                            let sz = Snap.fmt_bytes(s.logical_bytes)
+                            let lsha = if len(s.flake_lock_sha) >= 8 { Str.substr(s.flake_lock_sha, 0, 8) } else { "-" }
+                            let g = if len(s.git_head) > 0 { s.git_head } else { "-" }
+                            let sv = if len(s.services_csv) > 0 { s.services_csv } else { "state" }
+                            Io.println!("  ${s.name}  [${s.cow_mode}]  ${sz}  (${sv})  git:${g}  lock:${lsha}")
+                        }
+                    }
+                },
+                Result.Err(e) => {
+                    Io.eprintln!("error: " + e)
+                    Os.exit!(1)
+                },
+            }
+            return
+        }
+        if sub == "rewind" {
+            if len(args) < 4 {
+                Io.eprintln!("usage: ingot snapshot rewind <name> [--with-lock] [--dir D] [--json]")
+                Os.exit!(1)
+            }
+            let with_lock = has_flag(args, "--with-lock")
+            match SnapOps.snapshot_rewind!(dir, args[3], with_lock) {
+                Result.Ok(r) => {
+                    if want_json {
+                        Io.println!(Mcp.encode_snap_rewind_json(r))
+                    } else {
+                        for w in r.warnings {
+                            Io.println!("  warn:     ${w}")
+                        }
+                        Io.println!("  restored: .ingot/snapshots/${r.name} -> .ingot/state (" + Snap.fmt_bytes(r.logical_bytes) + ", ${r.cow_mode})")
+                        if r.restored_lock {
+                            Io.println!("  lock:     restored flake.lock (previous lock snapshotted for rollback)")
+                        }
+                        if r.restarted {
+                            Io.println!("  restarted: native stack services back up")
+                        }
+                        Io.println!("Rewound stack to '${r.name}' in ${r.elapsed_ms}ms")
+                    }
+                },
+                Result.Err(e) => {
+                    Io.eprintln!("error: " + e)
+                    Os.exit!(1)
+                },
+            }
+            return
+        }
+        if sub == "rm" || sub == "remove" {
+            if len(args) < 4 {
+                Io.eprintln!("usage: ingot snapshot rm <name> [--dir D]")
+                Os.exit!(1)
+            }
+            match SnapOps.snapshot_remove!(dir, args[3]) {
+                Result.Ok(n) => Io.println!("Removed snapshot '${n}'"),
+                Result.Err(e) => {
+                    Io.eprintln!("error: " + e)
+                    Os.exit!(1)
+                },
+            }
+            return
+        }
+        Io.eprintln!("unknown snapshot subcommand '${sub}' (use save, ls, rewind, or rm)")
+        Os.exit!(1)
+        return
+    }
+
+    if cmd == "fork" {
+        if len(args) < 3 {
+            Io.eprintln!("usage: ingot fork <name> [--from <snapshot|live>] [--branch B] [--no-worktree] | ls | exec <name> -- <cmd...> | drop <name> [--keep-worktree]")
+            Os.exit!(1)
+        }
+        let sub = args[2]
+        if sub == "ls" || sub == "list" {
+            match SnapOps.fork_list!(dir) {
+                Result.Ok(forks) => {
+                    if want_json {
+                        Io.println!(Mcp.encode_fork_list_json(forks))
+                    } else if len(forks) == 0 {
+                        Io.println!("No active forks. Run `ingot fork <name> [--from <snapshot>]`.")
+                    } else {
+                        Io.println!("Stack forks (${len(forks)}):")
+                        for it in forks {
+                            let f = it.fork
+                            let st = if it.running { "up" } else { "idle" }
+                            let pts = if len(f.ports_csv) > 0 { "  ports:" + f.ports_csv } else { "" }
+                            Io.println!("  ${f.name}  [${st}]  ${f.worktree_path}  base:${f.base_snapshot}  sockets:${f.run_dir}${pts}")
+                        }
+                    }
+                },
+                Result.Err(e) => {
+                    Io.eprintln!("error: " + e)
+                    Os.exit!(1)
+                },
+            }
+            return
+        }
+        if sub == "drop" || sub == "rm" {
+            if len(args) < 4 {
+                Io.eprintln!("usage: ingot fork drop <name> [--keep-worktree] [--dir D]")
+                Os.exit!(1)
+            }
+            let keep_wt = has_flag(args, "--keep-worktree")
+            match SnapOps.fork_drop!(dir, args[3], keep_wt) {
+                Result.Ok(n) => Io.println!("Dropped fork '${n}' (stopped services, cleaned sockets & state)"),
+                Result.Err(e) => {
+                    Io.eprintln!("error: " + e)
+                    Os.exit!(1)
+                },
+            }
+            return
+        }
+        if sub == "exec" {
+            if len(args) < 5 {
+                Io.eprintln!("usage: ingot fork exec <name> -- <cmd...>")
+                Os.exit!(1)
+            }
+            let fname = args[3]
+            var cmd_args: [str] = []
+            var seen_dd = false
+            var ai = 4
+            while ai < len(args) {
+                if !seen_dd && args[ai] == "--" {
+                    seen_dd = true
+                    ai += 1
+                    continue
+                }
+                cmd_args = push(cmd_args, args[ai])
+                ai += 1
+            }
+            match SnapOps.fork_exec!(dir, fname, cmd_args) {
+                Result.Ok(o) => {
+                    if len(o.stdout) > 0 { Io.print!(o.stdout) }
+                    if len(o.stderr) > 0 { Io.eprint!(o.stderr) }
+                    if o.status != 0 { Os.exit!(o.status) }
+                },
+                Result.Err(e) => {
+                    Io.eprintln!("error: " + e)
+                    Os.exit!(1)
+                },
+            }
+            return
+        }
+        // Default: `ingot fork <name> [--from <snapshot|live>] [--branch B] [--no-worktree]`
+        let fname = sub
+        let from_ref = flag_val(args, "--from", "live")
+        let branch = flag_val(args, "--branch", "")
+        let no_wt = has_flag(args, "--no-worktree")
+        match SnapOps.fork_create!(dir, fname, from_ref, branch, no_wt) {
+            Result.Ok(r) => {
+                if want_json {
+                    Io.println!(Mcp.encode_fork_create_json(r))
+                } else {
+                    Io.println!("Fork '${r.name}' ready (${r.elapsed_ms}ms):")
+                    Io.println!("  worktree: ${r.worktree_path} (branch: ${r.branch})")
+                    Io.println!("  state:    cloned '${r.base_snapshot}' -> ${r.state_dir} (" + Snap.fmt_bytes(r.logical_bytes) + ", ${r.cow_mode})")
+                    Io.println!("  sockets:  ${r.run_dir} (isolated UDS, 0 collisions)")
+                    if len(r.ports_csv) > 0 {
+                        Io.println!("  ports:    ${r.ports_csv} (offset +${r.port_offset})")
+                    }
+                    if r.started {
+                        Io.println!("  status:   up (native services started)")
+                    }
+                    Io.println!("  exec:     ingot fork exec ${r.name} -- <cmd...>")
+                }
+            },
+            Result.Err(e) => {
+                Io.eprintln!("error: " + e)
+                Os.exit!(1)
+            },
         }
         return
     }

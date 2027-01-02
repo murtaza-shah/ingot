@@ -2361,15 +2361,16 @@ fn service_env_exports_sh(svcs: [ServiceSpec]) -> str {
         } else if s.preset == "caddy" || s.preset == "nginx" {
             let p_str = Conv.i64_to_str(s.port)
             out = out +
-                "    export " + up + "_URL=\"http://127.0.0.1:" + p_str + "\"\n" +
-                "    export EDGE_URL=\"http://127.0.0.1:" + p_str + "\"\n"
+                "    export " + up + "_PORT=\"$((" + p_str + " + INGOT_PORT_OFFSET))\"\n" +
+                "    export " + up + "_URL=\"http://127.0.0.1:$" + up + "_PORT\"\n" +
+                "    export EDGE_URL=\"http://127.0.0.1:$" + up + "_PORT\"\n"
         } else {
             if s.transport == "unix" {
                 out = out + "    export INGOT_" + up + "_SOCK=\"$INGOT_RUN/" + s.name + ".sock\"\n"
             } else if s.port > 0 {
                 let p_str = Conv.i64_to_str(s.port)
-                out = out + "    export INGOT_" + up + "_PORT=\"" + p_str + "\"\n"
-                out = out + "    export " + up + "_URL=\"http://127.0.0.1:" + p_str + "\"\n"
+                out = out + "    export INGOT_" + up + "_PORT=\"$((" + p_str + " + INGOT_PORT_OFFSET))\"\n"
+                out = out + "    export " + up + "_URL=\"http://127.0.0.1:$INGOT_" + up + "_PORT\"\n"
             }
         }
         for ex in s.exports {
@@ -2463,13 +2464,14 @@ fn service_start_block_sh(s: ServiceSpec, all_svcs: [ServiceSpec]) -> str {
             out = out + "      CADDY_CFG=\"" + s.config + "\"\n"
         } else {
             out = out +
+                "      CADDY_PORT=\"$((" + p_str + " + INGOT_PORT_OFFSET))\"\n" +
                 "      CADDY_CFG=\"$INGOT_RUN/" + n + ".Caddyfile\"\n" +
                 "      cat > \"$CADDY_CFG\" <<INGOT_CADDY_EOF\n" +
                 "{\n" +
                 "  admin unix/" + admin_sock + "\n" +
                 "  auto_https off\n" +
                 "}\n" +
-                ":" + p_str + " {\n" +
+                ":$CADDY_PORT {\n" +
                 "  reverse_proxy " + proxy_target + "\n" +
                 "}\n" +
                 "INGOT_CADDY_EOF\n"
@@ -2495,7 +2497,7 @@ fn service_start_block_sh(s: ServiceSpec, all_svcs: [ServiceSpec]) -> str {
         let ready_cmd = if len(s.ready) > 0 {
             s.ready
         } else {
-            "bash -c 'exec 3<>/dev/tcp/127.0.0.1/" + p_str + "' 2>/dev/null"
+            "bash -c 'exec 3<>/dev/tcp/127.0.0.1/'\"$((" + p_str + " + INGOT_PORT_OFFSET))\" 2>/dev/null"
         }
         out = out +
             "      mkdir -p \"$INGOT_SVC_STATE/temp\" \"$INGOT_SVC_STATE/logs\"\n"
@@ -2503,6 +2505,7 @@ fn service_start_block_sh(s: ServiceSpec, all_svcs: [ServiceSpec]) -> str {
             out = out + "      NGINX_CFG=\"" + s.config + "\"\n"
         } else {
             out = out +
+                "      NGINX_PORT=\"$((" + p_str + " + INGOT_PORT_OFFSET))\"\n" +
                 "      NGINX_CFG=\"$INGOT_RUN/" + n + ".nginx.conf\"\n" +
                 "      cat > \"$NGINX_CFG\" <<INGOT_NGINX_EOF\n" +
                 "daemon off;\n" +
@@ -2518,7 +2521,7 @@ fn service_start_block_sh(s: ServiceSpec, all_svcs: [ServiceSpec]) -> str {
                 "  uwsgi_temp_path $INGOT_SVC_STATE/temp/uwsgi;\n" +
                 "  scgi_temp_path $INGOT_SVC_STATE/temp/scgi;\n" +
                 "  server {\n" +
-                "    listen 127.0.0.1:" + p_str + ";\n" +
+                "    listen 127.0.0.1:$NGINX_PORT;\n" +
                 "    location / {\n" +
                 "      proxy_pass " + proxy_pass + ";\n" +
                 "      proxy_set_header Host \\$host;\n" +
@@ -2612,12 +2615,32 @@ pub fn generate_stack_services_nix(
         list_lines = list_lines + "        echo \"  - " + s.name + " [" + s.preset + ", " + s.transport + "]\"\n"
     }
 
-    // Reverse order for clean shutdown
+    // Reverse order for clean shutdown & crash-consistent quiesce
     var down_blocks = ""
+    var quiesce_blocks = ""
     var ri = len(ordered) - 1
     while ri >= 0 {
         let s = ordered[ri]
         let sig = if s.preset == "nginx" { "QUIT" } else { "TERM" }
+        if s.preset == "postgres" {
+            let p_str = Conv.i64_to_str(s.port)
+            if s.transport == "unix" {
+                quiesce_blocks = quiesce_blocks +
+                    "        if is_running \"" + s.name + "\"; then psql -h \"$INGOT_RUN/" + s.name + "\" -p " + p_str + " -U postgres -c 'CHECKPOINT;' >/dev/null 2>&1 || true; fi\n"
+            } else {
+                quiesce_blocks = quiesce_blocks +
+                    "        if is_running \"" + s.name + "\"; then psql -h 127.0.0.1 -p " + p_str + " -U postgres -c 'CHECKPOINT;' >/dev/null 2>&1 || true; fi\n"
+            }
+        } else if s.preset == "redis" {
+            let cli_name = if s.package == "valkey" || s.package == "pkgs.valkey" { "valkey-cli" } else { "redis-cli" }
+            if s.transport == "unix" {
+                quiesce_blocks = quiesce_blocks +
+                    "        if is_running \"" + s.name + "\"; then " + cli_name + " -s \"$INGOT_RUN/" + s.name + ".sock\" SAVE >/dev/null 2>&1 || true; fi\n"
+            } else {
+                quiesce_blocks = quiesce_blocks +
+                    "        if is_running \"" + s.name + "\"; then " + cli_name + " -h 127.0.0.1 -p " + Conv.i64_to_str(s.port) + " SAVE >/dev/null 2>&1 || true; fi\n"
+            }
+        }
         down_blocks = down_blocks +
             "        stop_service \"" + s.name + "\" \"" + sig + "\"\n"
         ri = ri - 1
@@ -2664,6 +2687,7 @@ pub fn generate_stack_services_nix(
         "    read -r STACK_HASH _ < <(printf '%s' \"$PWD/" + clean + "\" | cksum)\n" +
         "    export INGOT_RUN=\"''$" + "{INGOT_STACK_DIR:-/tmp/ingot/$STACK_HASH}\"\n" +
         "    export INGOT_STATE=\"''$" + "{INGOT_STATE_DIR:-$PWD/.ingot/state}\"\n" +
+        "    export INGOT_PORT_OFFSET=\"''$" + "{INGOT_PORT_OFFSET:-0}\"\n" +
         "    mkdir -p \"$INGOT_RUN\" \"$INGOT_STATE/logs\" \"$PWD/.ingot\"\n" +
         "    ln -sfn \"$INGOT_RUN\" \"$PWD/.ingot/run\"\n" +
         exports_sh +
@@ -2717,6 +2741,12 @@ pub fn generate_stack_services_nix(
         "        echo \"" + clean + " stopping native services...\"\n" +
         "        stop_all\n" +
         "        echo \"" + clean + " stopped.\"\n" +
+        "        ;;\n" +
+        "      quiesce)\n" +
+        "        echo \"" + clean + " quiescing native services for CoW snapshot...\"\n" +
+        quiesce_blocks +
+        "        stop_all\n" +
+        "        echo \"" + clean + " quiesced.\"\n" +
         "        ;;\n" +
         "      status)\n" +
         "        echo \"" + clean + " status (sockets: $INGOT_RUN):\"\n" +

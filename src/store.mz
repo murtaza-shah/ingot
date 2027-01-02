@@ -40,6 +40,30 @@ pub struct StoreStats {
     last_closure_bytes: i64,
 }
 
+pub struct StackSnapshot {
+    name: str,
+    created_ms: i64,
+    git_head: str,
+    flake_lock_sha: str,
+    flake_lock: str,
+    services_csv: str,
+    logical_bytes: i64,
+    cow_mode: str,
+}
+
+pub struct StackFork {
+    name: str,
+    worktree_path: str,
+    branch: str,
+    base_snapshot: str,
+    stack_hash: str,
+    run_dir: str,
+    state_dir: str,
+    port_offset: i64,
+    ports_csv: str,
+    created_ms: i64,
+}
+
 const B64_ALPHA: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
 
 fn b64_val(b: i64) -> i64 {
@@ -118,6 +142,8 @@ pub fn open_store!(project_dir: str) -> Result<Db.Db, str> {
     let _ = Db.exec!(db, "CREATE TABLE IF NOT EXISTS StorePkgs (attr TEXT PRIMARY KEY, bins TEXT NOT NULL, libs TEXT NOT NULL, category TEXT NOT NULL, summary TEXT NOT NULL, source TEXT NOT NULL)")?
     let _ = Db.exec!(db, "CREATE TABLE IF NOT EXISTS Brain (id TEXT PRIMARY KEY, weights_b64 TEXT NOT NULL, updated_ms INTEGER NOT NULL)")?
     let _ = Db.exec!(db, "CREATE TABLE IF NOT EXISTS Meta (k TEXT PRIMARY KEY, v TEXT NOT NULL)")?
+    let _ = Db.exec!(db, "CREATE TABLE IF NOT EXISTS StackSnapshots (name TEXT PRIMARY KEY, created_ms INTEGER NOT NULL, git_head TEXT NOT NULL, flake_lock_sha TEXT NOT NULL, flake_lock TEXT NOT NULL, services_csv TEXT NOT NULL, logical_bytes INTEGER NOT NULL DEFAULT 0, cow_mode TEXT NOT NULL)")?
+    let _ = Db.exec!(db, "CREATE TABLE IF NOT EXISTS StackForks (name TEXT PRIMARY KEY, worktree_path TEXT NOT NULL, branch TEXT NOT NULL, base_snapshot TEXT NOT NULL, stack_hash TEXT NOT NULL, run_dir TEXT NOT NULL, state_dir TEXT NOT NULL, port_offset INTEGER NOT NULL DEFAULT 0, ports_csv TEXT NOT NULL, created_ms INTEGER NOT NULL)")?
     return Result.Ok(db)
 }
 
@@ -409,4 +435,129 @@ pub fn get_stats!(project_dir: str) -> Result<StoreStats, str> {
         brain_steps: Ncm.steps(brain),
         last_closure_bytes: last_c,
     })
+}
+
+pub fn save_stack_snapshot!(db: Db.Db, snap: StackSnapshot) {
+    let st = maza_db_prepare!(db, "INSERT INTO StackSnapshots(name, created_ms, git_head, flake_lock_sha, flake_lock, services_csv, logical_bytes, cow_mode) VALUES(?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(name) DO UPDATE SET created_ms=excluded.created_ms, git_head=excluded.git_head, flake_lock_sha=excluded.flake_lock_sha, flake_lock=excluded.flake_lock, services_csv=excluded.services_csv, logical_bytes=excluded.logical_bytes, cow_mode=excluded.cow_mode")
+    maza_db_bind_str!(st, 1, snap.name)
+    maza_db_bind_i64!(st, 2, snap.created_ms)
+    maza_db_bind_str!(st, 3, snap.git_head)
+    maza_db_bind_str!(st, 4, snap.flake_lock_sha)
+    maza_db_bind_str!(st, 5, snap.flake_lock)
+    maza_db_bind_str!(st, 6, snap.services_csv)
+    maza_db_bind_i64!(st, 7, snap.logical_bytes)
+    maza_db_bind_str!(st, 8, snap.cow_mode)
+    let _ = maza_db_exec_stmt!(st)
+}
+
+pub fn list_stack_snapshots!(db: Db.Db) -> [StackSnapshot] {
+    var out: [StackSnapshot] = []
+    let st = maza_db_prepare!(db, "SELECT name, created_ms, git_head, flake_lock_sha, flake_lock, services_csv, logical_bytes, cow_mode FROM StackSnapshots ORDER BY created_ms DESC")
+    while maza_db_step!(st) == 1 {
+        out = push(out, StackSnapshot {
+            name: maza_db_col_str(st, 0),
+            created_ms: maza_db_col_i64(st, 1),
+            git_head: maza_db_col_str(st, 2),
+            flake_lock_sha: maza_db_col_str(st, 3),
+            flake_lock: maza_db_col_str(st, 4),
+            services_csv: maza_db_col_str(st, 5),
+            logical_bytes: maza_db_col_i64(st, 6),
+            cow_mode: maza_db_col_str(st, 7),
+        })
+    }
+    return out
+}
+
+pub fn get_stack_snapshot!(db: Db.Db, name: str) -> Result<StackSnapshot, str> {
+    let st = maza_db_prepare!(db, "SELECT name, created_ms, git_head, flake_lock_sha, flake_lock, services_csv, logical_bytes, cow_mode FROM StackSnapshots WHERE name = ?")
+    maza_db_bind_str!(st, 1, name)
+    if maza_db_step!(st) == 1 {
+        return Result.Ok(StackSnapshot {
+            name: maza_db_col_str(st, 0),
+            created_ms: maza_db_col_i64(st, 1),
+            git_head: maza_db_col_str(st, 2),
+            flake_lock_sha: maza_db_col_str(st, 3),
+            flake_lock: maza_db_col_str(st, 4),
+            services_csv: maza_db_col_str(st, 5),
+            logical_bytes: maza_db_col_i64(st, 6),
+            cow_mode: maza_db_col_str(st, 7),
+        })
+    }
+    return Result.Err("snapshot not found: " + name)
+}
+
+pub fn delete_stack_snapshot!(db: Db.Db, name: str) {
+    let st = maza_db_prepare!(db, "DELETE FROM StackSnapshots WHERE name = ?")
+    maza_db_bind_str!(st, 1, name)
+    let _ = maza_db_exec_stmt!(st)
+}
+
+pub fn save_stack_fork!(db: Db.Db, fork: StackFork) {
+    let st = maza_db_prepare!(db, "INSERT INTO StackForks(name, worktree_path, branch, base_snapshot, stack_hash, run_dir, state_dir, port_offset, ports_csv, created_ms) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(name) DO UPDATE SET worktree_path=excluded.worktree_path, branch=excluded.branch, base_snapshot=excluded.base_snapshot, stack_hash=excluded.stack_hash, run_dir=excluded.run_dir, state_dir=excluded.state_dir, port_offset=excluded.port_offset, ports_csv=excluded.ports_csv, created_ms=excluded.created_ms")
+    maza_db_bind_str!(st, 1, fork.name)
+    maza_db_bind_str!(st, 2, fork.worktree_path)
+    maza_db_bind_str!(st, 3, fork.branch)
+    maza_db_bind_str!(st, 4, fork.base_snapshot)
+    maza_db_bind_str!(st, 5, fork.stack_hash)
+    maza_db_bind_str!(st, 6, fork.run_dir)
+    maza_db_bind_str!(st, 7, fork.state_dir)
+    maza_db_bind_i64!(st, 8, fork.port_offset)
+    maza_db_bind_str!(st, 9, fork.ports_csv)
+    maza_db_bind_i64!(st, 10, fork.created_ms)
+    let _ = maza_db_exec_stmt!(st)
+}
+
+pub fn list_stack_forks!(db: Db.Db) -> [StackFork] {
+    var out: [StackFork] = []
+    let st = maza_db_prepare!(db, "SELECT name, worktree_path, branch, base_snapshot, stack_hash, run_dir, state_dir, port_offset, ports_csv, created_ms FROM StackForks ORDER BY created_ms DESC")
+    while maza_db_step!(st) == 1 {
+        out = push(out, StackFork {
+            name: maza_db_col_str(st, 0),
+            worktree_path: maza_db_col_str(st, 1),
+            branch: maza_db_col_str(st, 2),
+            base_snapshot: maza_db_col_str(st, 3),
+            stack_hash: maza_db_col_str(st, 4),
+            run_dir: maza_db_col_str(st, 5),
+            state_dir: maza_db_col_str(st, 6),
+            port_offset: maza_db_col_i64(st, 7),
+            ports_csv: maza_db_col_str(st, 8),
+            created_ms: maza_db_col_i64(st, 9),
+        })
+    }
+    return out
+}
+
+pub fn get_stack_fork!(db: Db.Db, name: str) -> Result<StackFork, str> {
+    let st = maza_db_prepare!(db, "SELECT name, worktree_path, branch, base_snapshot, stack_hash, run_dir, state_dir, port_offset, ports_csv, created_ms FROM StackForks WHERE name = ?")
+    maza_db_bind_str!(st, 1, name)
+    if maza_db_step!(st) == 1 {
+        return Result.Ok(StackFork {
+            name: maza_db_col_str(st, 0),
+            worktree_path: maza_db_col_str(st, 1),
+            branch: maza_db_col_str(st, 2),
+            base_snapshot: maza_db_col_str(st, 3),
+            stack_hash: maza_db_col_str(st, 4),
+            run_dir: maza_db_col_str(st, 5),
+            state_dir: maza_db_col_str(st, 6),
+            port_offset: maza_db_col_i64(st, 7),
+            ports_csv: maza_db_col_str(st, 8),
+            created_ms: maza_db_col_i64(st, 9),
+        })
+    }
+    return Result.Err("fork not found: " + name)
+}
+
+pub fn delete_stack_fork!(db: Db.Db, name: str) {
+    let st = maza_db_prepare!(db, "DELETE FROM StackForks WHERE name = ?")
+    maza_db_bind_str!(st, 1, name)
+    let _ = maza_db_exec_stmt!(st)
+}
+
+pub fn used_fork_port_offsets!(db: Db.Db) -> [i64] {
+    var out: [i64] = []
+    let st = maza_db_prepare!(db, "SELECT port_offset FROM StackForks WHERE port_offset > 0")
+    while maza_db_step!(st) == 1 {
+        out = push(out, maza_db_col_i64(st, 0))
+    }
+    return out
 }

@@ -1,0 +1,767 @@
+import std.Conv
+import std.Fs
+import std.Os
+import std.Str
+import std.Time
+import src.core.compose as Comp
+import src.core.snapshot as Snap
+import src.store as Store
+
+// Effectful CoW Stack Snapshot (`ingot snapshot`) & Worktree Fork (`ingot fork`) operations.
+// Drives the pure `strict machine` lifecycles in `src/core/snapshot.mz` and persists metadata in `.ingot/ingot.db`.
+
+pub struct SnapSaveResult {
+    name: str,
+    snap_dir: str,
+    cow_mode: str,
+    logical_bytes: i64,
+    git_head: str,
+    flake_lock_sha: str,
+    services_csv: str,
+    quiesced: bool,
+    elapsed_ms: i64,
+}
+
+pub struct SnapRewindResult {
+    name: str,
+    cow_mode: str,
+    logical_bytes: i64,
+    restored_lock: bool,
+    restarted: bool,
+    warnings: [str],
+    elapsed_ms: i64,
+}
+
+pub struct ForkCreateResult {
+    name: str,
+    worktree_path: str,
+    branch: str,
+    base_snapshot: str,
+    stack_hash: str,
+    run_dir: str,
+    state_dir: str,
+    port_offset: i64,
+    ports_csv: str,
+    cow_mode: str,
+    logical_bytes: i64,
+    started: bool,
+    elapsed_ms: i64,
+}
+
+pub struct ForkListItem {
+    fork: Store.StackFork,
+    running: bool,
+    active_pids: i64,
+}
+
+fn is_darwin!() -> bool {
+    match Os.cmd("uname", ["-s"]) |> Os.exec_with! {
+        Result.Ok(o) => return Str.trim(o.stdout) == "Darwin",
+        Result.Err(_) => return false,
+    }
+}
+
+fn dir_logical_bytes!(path: str) -> i64 {
+    if !Fs.exists!(path) { return 0 }
+    match Os.cmd("du", ["-sk", path]) |> Os.exec_with! {
+        Result.Ok(o) => {
+            if o.status == 0 {
+                let t = Str.trim(o.stdout)
+                var num = ""
+                var i = 0
+                while i < len(t) {
+                    let b = Str.byte_at(t, i)
+                    if b >= 48 && b <= 57 {
+                        num = num + Str.substr(t, i, 1)
+                    } else {
+                        break
+                    }
+                    i += 1
+                }
+                if len(num) > 0 && Str.is_i64(num) {
+                    return Str.parse_i64(num) * 1024
+                }
+            }
+            return 0
+        },
+        Result.Err(_) => return 0,
+    }
+}
+
+fn rm_rf!(path: str) {
+    if len(path) == 0 || path == "/" { return }
+    let _ = Os.cmd("rm", ["-rf", path]) |> Os.exec_with!
+}
+
+// Copy-on-Write directory clone: APFS `cp -cR` on macOS, `cp -a --reflink=auto` on Linux, graceful fallback.
+pub fn cow_clone_dir!(src: str, dst: str) -> Result<(str, i64), str> {
+    if !Fs.exists!(src) {
+        return Result.Err("source directory does not exist: " + src)
+    }
+    rm_rf!(dst)
+    var mode = "copy"
+    if is_darwin!() {
+        match Os.cmd("cp", ["-cR", src, dst]) |> Os.exec_with! {
+            Result.Ok(o) => {
+                if o.status == 0 {
+                    mode = "apfs-clone"
+                } else {
+                    rm_rf!(dst)
+                    let fb = Os.cmd("cp", ["-aR", src, dst]) |> Os.exec_with!?
+                    if fb.status != 0 {
+                        return Result.Err("failed to copy state directory: " + Str.trim(fb.stderr))
+                    }
+                    mode = "copy"
+                }
+            },
+            Result.Err(e) => return Result.Err("clone failed: " + e),
+        }
+    } else {
+        match Os.cmd("cp", ["-a", "--reflink=always", src, dst]) |> Os.exec_with! {
+            Result.Ok(o) => {
+                if o.status == 0 {
+                    mode = "reflink"
+                } else {
+                    rm_rf!(dst)
+                    let fb = Os.cmd("cp", ["-a", src, dst]) |> Os.exec_with!?
+                    if fb.status != 0 {
+                        return Result.Err("failed to copy state directory: " + Str.trim(fb.stderr))
+                    }
+                    mode = "copy"
+                }
+            },
+            Result.Err(e) => return Result.Err("clone failed: " + e),
+        }
+    }
+    let bytes = dir_logical_bytes!(dst)
+    return Result.Ok((mode, bytes))
+}
+
+fn git_head_short!(dir: str) -> str {
+    match Os.cmd("git", ["rev-parse", "--short", "HEAD"]) |> Os.with_cwd(dir) |> Os.exec_with! {
+        Result.Ok(o) => if o.status == 0 { return Str.trim(o.stdout) } else { return "" },
+        Result.Err(_) => return "",
+    }
+}
+
+fn is_git_repo!(dir: str) -> bool {
+    match Os.cmd("git", ["rev-parse", "--is-inside-work-tree"]) |> Os.with_cwd(dir) |> Os.exec_with! {
+        Result.Ok(o) => return o.status == 0 && Str.trim(o.stdout) == "true",
+        Result.Err(_) => return false,
+    }
+}
+
+fn read_ingot_services!(dir: str) -> [Comp.ServiceSpec] {
+    let p = dir + "/ingot.toml"
+    if !Fs.exists!(p) { return [] }
+    match Fs.read_file!(p) {
+        Result.Ok(raw) => return Comp.parse_ingot_toml_services(raw),
+        Result.Err(_) => return [],
+    }
+}
+
+fn services_csv_of(svcs: [Comp.ServiceSpec]) -> str {
+    var names: [str] = []
+    for s in svcs {
+        names = push(names, s.name)
+    }
+    return Str.join(names, ", ")
+}
+
+fn count_live_pids!(run_dir: str) -> i64 {
+    if !Fs.exists!(run_dir) { return 0 }
+    match Fs.read_dir!(run_dir) {
+        Result.Ok(entries) => {
+            var count = 0
+            for e in entries {
+                if Str.ends_with(e, ".pid") {
+                    match Fs.read_file!(run_dir + "/" + e) {
+                        Result.Ok(pid_raw) => {
+                            let pid = Str.trim(pid_raw)
+                            if len(pid) > 0 && Str.is_i64(pid) {
+                                match Os.cmd("kill", ["-0", pid]) |> Os.exec_with! {
+                                    Result.Ok(o) => if o.status == 0 { count += 1 },
+                                    Result.Err(_) => {},
+                                }
+                            }
+                        },
+                        Result.Err(_) => {},
+                    }
+                }
+            }
+            return count
+        },
+        Result.Err(_) => return 0,
+    }
+}
+
+fn stop_run_dir_pids!(run_dir: str) {
+    if !Fs.exists!(run_dir) { return }
+    match Fs.read_dir!(run_dir) {
+        Result.Ok(entries) => {
+            for e in entries {
+                if Str.ends_with(e, ".pid") {
+                    match Fs.read_file!(run_dir + "/" + e) {
+                        Result.Ok(pid_raw) => {
+                            let pid = Str.trim(pid_raw)
+                            if len(pid) > 0 && Str.is_i64(pid) {
+                                let _ = Os.cmd("kill", ["-TERM", pid]) |> Os.exec_with!
+                                let _ = Os.cmd("pkill", ["-TERM", "-P", pid]) |> Os.exec_with!
+                            }
+                        },
+                        Result.Err(_) => {},
+                    }
+                    rm_rf!(run_dir + "/" + e)
+                }
+            }
+        },
+        Result.Err(_) => {},
+    }
+}
+
+// Find a built native stack executable if present (`.ingot/stack-bin` or `./result/bin/*`).
+fn find_stack_bin!(dir: str) -> str {
+    let custom = dir + "/.ingot/stack-bin"
+    if Fs.exists!(custom) { return custom }
+    let rbin = dir + "/result/bin"
+    if Fs.exists!(rbin) {
+        match Fs.read_dir!(rbin) {
+            Result.Ok(entries) => {
+                if len(entries) > 0 {
+                    return rbin + "/" + entries[0]
+                }
+            },
+            Result.Err(_) => {},
+        }
+    }
+    return ""
+}
+
+fn run_stack_cmd!(stack_bin: str, cwd: str, run_dir: str, state_dir: str, port_offset: i64, subcmd: str) -> bool {
+    if len(stack_bin) == 0 { return false }
+    var env_args: [str] = []
+    if len(run_dir) > 0 { env_args = push(env_args, "INGOT_STACK_DIR=" + run_dir) }
+    if len(state_dir) > 0 { env_args = push(env_args, "INGOT_STATE_DIR=" + state_dir) }
+    if port_offset > 0 { env_args = push(env_args, "INGOT_PORT_OFFSET=" + Conv.i64_to_str(port_offset)) }
+    env_args = push(env_args, stack_bin)
+    env_args = push(env_args, subcmd)
+    match Os.cmd("env", env_args) |> Os.with_cwd(cwd) |> Os.exec_with! {
+        Result.Ok(o) => return o.status == 0,
+        Result.Err(_) => return false,
+    }
+}
+
+fn read_flake_lock!(dir: str) -> str {
+    let p = dir + "/flake.lock"
+    if !Fs.exists!(p) { return "" }
+    match Fs.read_file!(p) {
+        Result.Ok(s) => return s,
+        Result.Err(_) => return "",
+    }
+}
+
+fn last_slash(s: str) -> i64 {
+    var i = len(s) - 1
+    while i >= 0 {
+        if Str.byte_at(s, i) == 47 { return i }
+        i -= 1
+    }
+    return -1
+}
+
+fn path_basename(p: str) -> str {
+    var s = p
+    while len(s) > 1 && Str.ends_with(s, "/") {
+        s = Str.substr(s, 0, len(s) - 1)
+    }
+    let idx = last_slash(s)
+    if idx >= 0 && idx + 1 < len(s) {
+        return Str.substr(s, idx + 1, len(s) - idx - 1)
+    }
+    return s
+}
+
+fn path_dirname(p: str) -> str {
+    var s = p
+    while len(s) > 1 && Str.ends_with(s, "/") {
+        s = Str.substr(s, 0, len(s) - 1)
+    }
+    let idx = last_slash(s)
+    if idx > 0 {
+        return Str.substr(s, 0, idx)
+    }
+    return "."
+}
+
+fn ports_to_csv(bindings: [Snap.PortBinding]) -> str {
+    var parts: [str] = []
+    for b in bindings {
+        parts = push(parts, b.service + ":" + Conv.i64_to_str(b.fork_port))
+    }
+    return Str.join(parts, ", ")
+}
+
+// ============================================================================
+// Public Snapshot Operations (`ingot snapshot save|ls|rewind|rm`)
+// ============================================================================
+
+pub fn snapshot_save!(project_dir: str, raw_name: str) -> Result<SnapSaveResult, str> {
+    let t0 = Time.monotonic_ns!()
+    let name = Snap.validate_name(raw_name)?
+    let state_dir = project_dir + "/.ingot/state"
+    let snaps_root = project_dir + "/.ingot/snapshots"
+    let snap_dir = snaps_root + "/" + name
+    let run_link = project_dir + "/.ingot/run"
+
+    let _ = Fs.mkdir_all!(snaps_root)?
+    if !Fs.exists!(state_dir) {
+        let _ = Fs.mkdir_all!(state_dir)?
+    }
+
+    let was_running = count_live_pids!(run_link) > 0
+    let stack_bin = find_stack_bin!(project_dir)
+
+    // Drive pure SnapshotLifecycle strict machine
+    var lc = Snap.SnapshotLifecycle.new(Snap.SnapshotLifecycleCtx {
+        name: name,
+        was_running: was_running,
+        steps: 0,
+    })
+
+    var quiesced = false
+    if was_running {
+        match Snap.SnapshotLifecycle.send(lc, Snap.SnapshotLifecycleEvent.BeginQuiesce) {
+            Result.Ok(next) => { lc = next },
+            Result.Err(_) => return Result.Err("invalid snapshot transition: BeginQuiesce"),
+        }
+        if len(stack_bin) > 0 {
+            if !run_stack_cmd!(stack_bin, project_dir, "", state_dir, 0, "quiesce") {
+                let _ = run_stack_cmd!(stack_bin, project_dir, "", state_dir, 0, "down")
+            }
+            quiesced = true
+        } else {
+            stop_run_dir_pids!(run_link)
+            quiesced = true
+        }
+        match Snap.SnapshotLifecycle.send(lc, Snap.SnapshotLifecycleEvent.Quiesced) {
+            Result.Ok(next) => { lc = next },
+            Result.Err(_) => return Result.Err("invalid snapshot transition: Quiesced"),
+        }
+    } else {
+        match Snap.SnapshotLifecycle.send(lc, Snap.SnapshotLifecycleEvent.SkipQuiesce) {
+            Result.Ok(next) => { lc = next },
+            Result.Err(_) => return Result.Err("invalid snapshot transition: SkipQuiesce"),
+        }
+    }
+
+    let clone_res = cow_clone_dir!(state_dir, snap_dir)
+    if was_running && len(stack_bin) > 0 {
+        let _ = run_stack_cmd!(stack_bin, project_dir, "", state_dir, 0, "up")
+    }
+    let pair = match clone_res {
+        Result.Ok(p) => p,
+        Result.Err(e) => {
+            let _ = Snap.SnapshotLifecycle.send(lc, Snap.SnapshotLifecycleEvent.Fail(e))
+            return Result.Err(e)
+        },
+    }
+
+    match Snap.SnapshotLifecycle.send(lc, Snap.SnapshotLifecycleEvent.Cloned(pair.0)) {
+        Result.Ok(next) => { lc = next },
+        Result.Err(_) => return Result.Err("invalid snapshot transition: Cloned"),
+    }
+    if was_running {
+        match Snap.SnapshotLifecycle.send(lc, Snap.SnapshotLifecycleEvent.Resumed(pair.0)) {
+            Result.Ok(next) => { lc = next },
+            Result.Err(_) => return Result.Err("invalid snapshot transition: Resumed"),
+        }
+    }
+
+    let lock_raw = read_flake_lock!(project_dir)
+    let lock_sha = Snap.lock_digest(lock_raw)
+    let git_head = git_head_short!(project_dir)
+    let svcs = read_ingot_services!(project_dir)
+    let svcs_csv = services_csv_of(svcs)
+
+    let db = Store.open_store!(project_dir)?
+    Store.save_stack_snapshot!(db, Store.StackSnapshot {
+        name: name,
+        created_ms: Time.now_ms!(),
+        git_head: git_head,
+        flake_lock_sha: lock_sha,
+        flake_lock: lock_raw,
+        services_csv: svcs_csv,
+        logical_bytes: pair.1,
+        cow_mode: pair.0,
+    })
+
+    let elapsed_ms = (Time.monotonic_ns!() - t0) / 1000000
+    return Result.Ok(SnapSaveResult {
+        name: name,
+        snap_dir: snap_dir,
+        cow_mode: pair.0,
+        logical_bytes: pair.1,
+        git_head: git_head,
+        flake_lock_sha: lock_sha,
+        services_csv: svcs_csv,
+        quiesced: quiesced,
+        elapsed_ms: elapsed_ms,
+    })
+}
+
+pub fn snapshot_list!(project_dir: str) -> Result<[Store.StackSnapshot], str> {
+    let db = Store.open_store!(project_dir)?
+    return Result.Ok(Store.list_stack_snapshots!(db))
+}
+
+pub fn snapshot_rewind!(project_dir: str, raw_name: str, with_lock: bool) -> Result<SnapRewindResult, str> {
+    let t0 = Time.monotonic_ns!()
+    let name = Snap.validate_name(raw_name)?
+    let db = Store.open_store!(project_dir)?
+    let snap = Store.get_stack_snapshot!(db, name)?
+
+    let snap_dir = project_dir + "/.ingot/snapshots/" + name
+    if !Fs.exists!(snap_dir) {
+        return Result.Err("snapshot data directory missing on disk: " + snap_dir)
+    }
+
+    let cur_lock_sha = Snap.lock_digest(read_flake_lock!(project_dir))
+    let cur_git = git_head_short!(project_dir)
+    let warnings = Snap.check_snapshot_drift(snap.flake_lock_sha, cur_lock_sha, snap.git_head, cur_git)
+
+    let state_dir = project_dir + "/.ingot/state"
+    let prev_dir = project_dir + "/.ingot/state.prev"
+    let run_link = project_dir + "/.ingot/run"
+    let was_running = count_live_pids!(run_link) > 0
+    let stack_bin = find_stack_bin!(project_dir)
+
+    var lc = Snap.RewindLifecycle.new(Snap.RewindLifecycleCtx {
+        name: name,
+        was_running: was_running,
+        steps: 0,
+    })
+
+    if was_running {
+        match Snap.RewindLifecycle.send(lc, Snap.RewindLifecycleEvent.StopServices) {
+            Result.Ok(next) => { lc = next },
+            Result.Err(_) => return Result.Err("invalid rewind transition: StopServices"),
+        }
+        if len(stack_bin) > 0 {
+            let _ = run_stack_cmd!(stack_bin, project_dir, "", state_dir, 0, "down")
+        } else {
+            stop_run_dir_pids!(run_link)
+        }
+        match Snap.RewindLifecycle.send(lc, Snap.RewindLifecycleEvent.Stopped) {
+            Result.Ok(next) => { lc = next },
+            Result.Err(_) => return Result.Err("invalid rewind transition: Stopped"),
+        }
+    } else {
+        match Snap.RewindLifecycle.send(lc, Snap.RewindLifecycleEvent.SkipStop) {
+            Result.Ok(next) => { lc = next },
+            Result.Err(_) => return Result.Err("invalid rewind transition: SkipStop"),
+        }
+    }
+
+    // Atomic swap: move live state -> state.prev, CoW-clone snapshot -> state, drop state.prev
+    rm_rf!(prev_dir)
+    var had_prev = false
+    if Fs.exists!(state_dir) {
+        let mv = Os.cmd("mv", [state_dir, prev_dir]) |> Os.exec_with!?
+        if mv.status != 0 {
+            return Result.Err("failed to stash current state: " + Str.trim(mv.stderr))
+        }
+        had_prev = true
+    }
+
+    let pair = match cow_clone_dir!(snap_dir, state_dir) {
+        Result.Ok(p) => p,
+        Result.Err(e) => {
+            let _ = Snap.RewindLifecycle.send(lc, Snap.RewindLifecycleEvent.SwapFailed)
+            if had_prev {
+                rm_rf!(state_dir)
+                let _ = Os.cmd("mv", [prev_dir, state_dir]) |> Os.exec_with!
+            }
+            let _ = Snap.RewindLifecycle.send(lc, Snap.RewindLifecycleEvent.PrevRestored(e))
+            return Result.Err("rewind clone failed (previous state restored): " + e)
+        },
+    }
+    rm_rf!(prev_dir)
+
+    match Snap.RewindLifecycle.send(lc, Snap.RewindLifecycleEvent.Swapped) {
+        Result.Ok(next) => { lc = next },
+        Result.Err(_) => return Result.Err("invalid rewind transition: Swapped"),
+    }
+
+    var restored_lock = false
+    if with_lock && len(snap.flake_lock) > 0 {
+        let cur_flake = match Fs.read_file!(project_dir + "/flake.nix") {
+            Result.Ok(s) => s,
+            Result.Err(_) => "",
+        }
+        let cur_lock = read_flake_lock!(project_dir)
+        let _ = Store.save_snapshot!(db, "pre-rewind:" + name, cur_flake, cur_lock, 0)
+        let _ = Fs.write_file!(project_dir + "/flake.lock", snap.flake_lock)?
+        restored_lock = true
+    }
+
+    var restarted = false
+    if was_running && len(stack_bin) > 0 {
+        restarted = run_stack_cmd!(stack_bin, project_dir, "", state_dir, 0, "up")
+        let _ = Snap.RewindLifecycle.send(lc, Snap.RewindLifecycleEvent.Started)
+    }
+
+    let elapsed_ms = (Time.monotonic_ns!() - t0) / 1000000
+    return Result.Ok(SnapRewindResult {
+        name: name,
+        cow_mode: pair.0,
+        logical_bytes: pair.1,
+        restored_lock: restored_lock,
+        restarted: restarted,
+        warnings: warnings,
+        elapsed_ms: elapsed_ms,
+    })
+}
+
+pub fn snapshot_remove!(project_dir: str, raw_name: str) -> Result<str, str> {
+    let name = Snap.validate_name(raw_name)?
+    let db = Store.open_store!(project_dir)?
+    let _ = Store.get_stack_snapshot!(db, name)?
+    rm_rf!(project_dir + "/.ingot/snapshots/" + name)
+    Store.delete_stack_snapshot!(db, name)
+    return Result.Ok(name)
+}
+
+// ============================================================================
+// Public Fork Operations (`ingot fork <name>|ls|exec|drop`)
+// ============================================================================
+
+pub fn fork_create!(
+    project_dir: str,
+    raw_name: str,
+    from_ref: str,
+    branch_arg: str,
+    no_worktree: bool
+) -> Result<ForkCreateResult, str> {
+    let t0 = Time.monotonic_ns!()
+    let name = Snap.validate_name(raw_name)?
+    let db = Store.open_store!(project_dir)?
+
+    match Store.get_stack_fork!(db, name) {
+        Result.Ok(_) => return Result.Err("fork '" + name + "' already exists (drop it first with `ingot fork drop " + name + "`)"),
+        Result.Err(_) => {},
+    }
+
+    // Resolve state source ("live" or a named snapshot)
+    let base_snap = if len(Str.trim(from_ref)) == 0 { "live" } else { Str.trim(from_ref) }
+    var src_state = project_dir + "/.ingot/state"
+    if base_snap != "live" {
+        let _ = Store.get_stack_snapshot!(db, base_snap)?
+        src_state = project_dir + "/.ingot/snapshots/" + base_snap
+        if !Fs.exists!(src_state) {
+            return Result.Err("snapshot directory missing: " + src_state)
+        }
+    } else if !Fs.exists!(src_state) {
+        let _ = Fs.mkdir_all!(src_state)?
+    }
+
+    var lc = Snap.ForkLifecycle.new(Snap.ForkLifecycleCtx { name: name, steps: 0 })
+
+    // 1. Prepare worktree or isolated directory
+    let real_dir = match Fs.realpath!(project_dir) {
+        Result.Ok(p) => p,
+        Result.Err(_) => project_dir,
+    }
+    var wt_path = ""
+    var branch = if len(Str.trim(branch_arg)) > 0 { Str.trim(branch_arg) } else { name }
+    var created_git_wt = false
+
+    if !no_worktree && is_git_repo!(real_dir) {
+        let parent = path_dirname(real_dir)
+        let repo_base = path_basename(real_dir)
+        wt_path = parent + "/" + repo_base + "--" + name
+        if Fs.exists!(wt_path) {
+            return Result.Err("target worktree path already exists: " + wt_path)
+        }
+        // Try creating a new branch first; if branch already exists, check it out directly.
+        let wt1 = Os.cmd("git", ["worktree", "add", "-b", branch, wt_path]) |> Os.with_cwd(real_dir) |> Os.exec_with!?
+        if wt1.status != 0 {
+            let wt2 = Os.cmd("git", ["worktree", "add", wt_path, branch]) |> Os.with_cwd(real_dir) |> Os.exec_with!?
+            if wt2.status != 0 {
+                return Result.Err("git worktree add failed: " + Str.trim(wt2.stderr))
+            }
+        }
+        created_git_wt = true
+    } else {
+        wt_path = real_dir + "/.ingot/forks/" + name
+        let _ = Fs.mkdir_all!(wt_path)?
+        branch = if no_worktree { "local" } else { "no-git" }
+    }
+
+    match Snap.ForkLifecycle.send(lc, Snap.ForkLifecycleEvent.PrepareWorktree(wt_path)) {
+        Result.Ok(next) => { lc = next },
+        Result.Err(_) => return Result.Err("invalid fork transition: PrepareWorktree"),
+    }
+
+    // 2. CoW-clone state into isolated fork state dir
+    let fork_ingot = wt_path + "/.ingot"
+    let state_dir = fork_ingot + "/state"
+    let _ = Fs.mkdir_all!(fork_ingot)?
+
+    let clone_pair = match cow_clone_dir!(src_state, state_dir) {
+        Result.Ok(p) => p,
+        Result.Err(e) => {
+            let _ = Snap.ForkLifecycle.send(lc, Snap.ForkLifecycleEvent.Rollback(e))
+            if created_git_wt {
+                let _ = Os.cmd("git", ["worktree", "remove", "--force", wt_path]) |> Os.with_cwd(real_dir) |> Os.exec_with!
+            } else {
+                rm_rf!(wt_path)
+            }
+            return Result.Err("fork state clone failed: " + e)
+        },
+    }
+
+    match Snap.ForkLifecycle.send(lc, Snap.ForkLifecycleEvent.CloneState(clone_pair.0)) {
+        Result.Ok(next) => { lc = next },
+        Result.Err(_) => return Result.Err("invalid fork transition: CloneState"),
+    }
+
+    // 3. Allocate deterministic UDS run dir & non-conflicting TCP port offset
+    let stack_hash = Snap.compute_fork_hash(real_dir, name)
+    let run_dir = "/tmp/ingot/" + stack_hash
+    let _ = Fs.mkdir_all!(run_dir)?
+    let _ = Os.cmd("ln", ["-sfn", run_dir, fork_ingot + "/run"]) |> Os.exec_with!
+
+    let used_offsets = Store.used_fork_port_offsets!(db)
+    let port_offset = Snap.next_port_offset(used_offsets)
+    let svcs = read_ingot_services!(real_dir)
+    let bindings = Snap.allocate_fork_ports(svcs, port_offset)
+    let ports_csv = ports_to_csv(bindings)
+
+    match Snap.ForkLifecycle.send(lc, Snap.ForkLifecycleEvent.AllocatePorts(port_offset)) {
+        Result.Ok(next) => { lc = next },
+        Result.Err(_) => return Result.Err("invalid fork transition: AllocatePorts"),
+    }
+
+    // 4. Start isolated stack if a built native stack binary exists
+    let stack_bin = find_stack_bin!(real_dir)
+    var started = false
+    if len(stack_bin) > 0 {
+        started = run_stack_cmd!(stack_bin, wt_path, run_dir, state_dir, port_offset, "up")
+    }
+
+    match Snap.ForkLifecycle.send(lc, Snap.ForkLifecycleEvent.Activate) {
+        Result.Ok(next) => { lc = next },
+        Result.Err(_) => return Result.Err("invalid fork transition: Activate"),
+    }
+
+    Store.save_stack_fork!(db, Store.StackFork {
+        name: name,
+        worktree_path: wt_path,
+        branch: branch,
+        base_snapshot: base_snap,
+        stack_hash: stack_hash,
+        run_dir: run_dir,
+        state_dir: state_dir,
+        port_offset: port_offset,
+        ports_csv: ports_csv,
+        created_ms: Time.now_ms!(),
+    })
+
+    let elapsed_ms = (Time.monotonic_ns!() - t0) / 1000000
+    return Result.Ok(ForkCreateResult {
+        name: name,
+        worktree_path: wt_path,
+        branch: branch,
+        base_snapshot: base_snap,
+        stack_hash: stack_hash,
+        run_dir: run_dir,
+        state_dir: state_dir,
+        port_offset: port_offset,
+        ports_csv: ports_csv,
+        cow_mode: clone_pair.0,
+        logical_bytes: clone_pair.1,
+        started: started,
+        elapsed_ms: elapsed_ms,
+    })
+}
+
+pub fn fork_list!(project_dir: str) -> Result<[ForkListItem], str> {
+    let db = Store.open_store!(project_dir)?
+    let forks = Store.list_stack_forks!(db)
+    var out: [ForkListItem] = []
+    for f in forks {
+        let pids = count_live_pids!(f.run_dir)
+        out = push(out, ForkListItem {
+            fork: f,
+            running: pids > 0,
+            active_pids: pids,
+        })
+    }
+    return Result.Ok(out)
+}
+
+pub fn fork_exec!(project_dir: str, raw_name: str, cmd_args: [str]) -> Result<Os.ExecOutput, str> {
+    if len(cmd_args) == 0 {
+        return Result.Err("no command provided to execute in fork")
+    }
+    let name = Snap.validate_name(raw_name)?
+    let db = Store.open_store!(project_dir)?
+    let f = Store.get_stack_fork!(db, name)?
+    var env_args: [str] = [
+        "INGOT_STACK_DIR=" + f.run_dir,
+        "INGOT_RUN=" + f.run_dir,
+        "INGOT_STATE_DIR=" + f.state_dir,
+        "INGOT_STATE=" + f.state_dir,
+        "INGOT_PORT_OFFSET=" + Conv.i64_to_str(f.port_offset),
+        "INGOT_FORK=" + f.name,
+    ]
+    for a in cmd_args {
+        env_args = push(env_args, a)
+    }
+    let out = Os.cmd("env", env_args) |> Os.with_cwd(f.worktree_path) |> Os.exec_with!?
+    return Result.Ok(out)
+}
+
+pub fn fork_drop!(project_dir: str, raw_name: str, keep_worktree: bool) -> Result<str, str> {
+    let name = Snap.validate_name(raw_name)?
+    let db = Store.open_store!(project_dir)?
+    let f = Store.get_stack_fork!(db, name)?
+
+    let real_dir = match Fs.realpath!(project_dir) {
+        Result.Ok(p) => p,
+        Result.Err(_) => project_dir,
+    }
+
+    // 1. Stop services & remove UDS run dir
+    let stack_bin = find_stack_bin!(real_dir)
+    if len(stack_bin) > 0 && count_live_pids!(f.run_dir) > 0 {
+        let _ = run_stack_cmd!(stack_bin, f.worktree_path, f.run_dir, f.state_dir, f.port_offset, "down")
+    }
+    stop_run_dir_pids!(f.run_dir)
+    rm_rf!(f.run_dir)
+
+    // 2. Remove cloned state dir
+    rm_rf!(f.state_dir)
+
+    // 3. Remove worktree or local fork dir unless --keep-worktree
+    if !keep_worktree && Fs.exists!(f.worktree_path) {
+        let local_prefix = real_dir + "/.ingot/forks/"
+        if Str.starts_with(f.worktree_path, local_prefix) {
+            rm_rf!(f.worktree_path)
+        } else if is_git_repo!(real_dir) {
+            let rm_wt = Os.cmd("git", ["worktree", "remove", "--force", f.worktree_path]) |> Os.with_cwd(real_dir) |> Os.exec_with!
+            match rm_wt {
+                Result.Ok(o) => {
+                    if o.status != 0 {
+                        rm_rf!(f.worktree_path)
+                        let _ = Os.cmd("git", ["worktree", "prune"]) |> Os.with_cwd(real_dir) |> Os.exec_with!
+                    }
+                },
+                Result.Err(_) => rm_rf!(f.worktree_path),
+            }
+        }
+    }
+
+    Store.delete_stack_fork!(db, name)
+    return Result.Ok(name)
+}
